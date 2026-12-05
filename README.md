@@ -1,6 +1,14 @@
-# NewBlackbox — Rootless Android Virtualization, Testing Bridge & Runtime Instrumentation
+# RemoteRoot — Rootless Android Virtualization, Testing Bridge & Runtime Instrumentation
 
-NewBlackbox is a rootless Android virtualization engine, distributed testing bridge, and agent-first runtime instrumentation platform. It runs Android apps inside isolated virtual profiles (`:pN`) without root, exposes remote control over an outbound WebSocket/HTTP/MCP control plane and an ADB-over-Tailnet shell, and includes Frida-style Java/native scripting, virtual GMS/microG support, and multi-layer native stealth.
+**RemoteRoot** is a rootless Android virtualization engine, distributed testing bridge, and agent-first runtime instrumentation platform. It runs Android apps inside isolated virtual profiles (`:pN`) without root, exposes remote control over an outbound WebSocket/HTTP/MCP control plane and an ADB-over-Tailnet shell, and includes Frida-style Java/native scripting, virtual GMS/microG support, and multi-layer native stealth.
+
+## Origin & Evolution
+
+RemoteRoot was originally developed on top of [**NewBlackbox**](https://github.com/ALEX5402/NewBlackbox) (itself built on **BlackBox**), which focused on local, on-device app cloning and multi-account virtual spaces. Over time, the project diverged substantially and shifted its goal from an interactive local app cloner to a **remote, root-equivalent control and instrumentation platform** for stock, unrooted Android 10+ devices:
+
+* **From local UI cloning to remote agent control**: Added an outbound WSS/HTTPS testing bridge, SQLite-backed Node.js control plane, 100-tool MCP server, and built-in ADB-over-Tailnet shell with the `blackbox` CLI so agents and CI runners can operate physical devices remotely without USB or root.
+* **From foreground-only apps to headless automation**: Added private-display headless execution (`BridgeDisplay`), multi-window UI/accessibility inspection, `PixelCopy` screenshots, persistent cross-lease snapshots, and in-process plugins (`mock_location`, `permissions`, `network`, `biometric`).
+* **From static containers to live runtime instrumentation**: Added a Frida-compatible Java/native scripting engine (`.bbscript.json`, `ArtJavaHook`, `DobbyHook`/`DobbyInstrument`, `GuestMiniScriptVm`, memory scanning/freezing, SSL tap/unpin), hot-pushable JSON rules and `InMemoryDexClassLoader` DEX hooks, virtual GMS/microG routing, and multi-layer `/proc`/linker/PLT/seccomp stealth with `SfiAudit` telemetry.
 
 ## Current Tool Status
 
@@ -89,7 +97,7 @@ Refer to [Docs.md](Docs.md) for core API usage.
 
 ## Underlying Open-Source Projects
 
-*   **Virtualization Framework**: VirtualApp, VirtualAPK, BlackBox
+*   **Virtualization Framework**: VirtualApp, VirtualAPK, BlackBox, NewBlackbox
 *   **Native Hooks**: Dobby, xDL
 *   **Reflection**: BlackReflection, FreeReflection
 
