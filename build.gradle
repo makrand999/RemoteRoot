@@ -7,7 +7,7 @@ alias(libs.plugins.android.application) apply false
 
 def baseMajor = 4
 def baseMinor = 0
-def basePatch = 3
+def basePatch = 17
 def ciBuildNumber = project.findProperty("ciBuildNumber")?.toString()?.trim()
 def parsedCiBuild = (ciBuildNumber != null && ciBuildNumber.isInteger()) ? ciBuildNumber.toInteger() : null
 def effectivePatch = (parsedCiBuild != null && parsedCiBuild > 0) ? (basePatch + parsedCiBuild) : basePatch

@@ -379,7 +379,7 @@ class MainActivity : LoadingActivity() {
                     val intent =
                             Intent(
                                     Intent.ACTION_VIEW,
-                                    Uri.parse("https://github.com/makrand999/NewBlackbox")
+                                    Uri.parse("https://github.com/makrand999/RemoteRoot")
                             )
                     startActivity(intent)
                 }

@@ -45,8 +45,8 @@ NewBlackbox is a rootless Android virtualization engine, distributed testing bri
 
 ```bash
 # Clone the repository
-git clone https://github.com/makrand999/NewBlackbox.git
-cd NewBlackbox
+git clone https://github.com/makrand999/RemoteRoot.git
+cd RemoteRoot
 
 # Run Android JVM unit tests
 ./gradlew testDebugUnitTest
