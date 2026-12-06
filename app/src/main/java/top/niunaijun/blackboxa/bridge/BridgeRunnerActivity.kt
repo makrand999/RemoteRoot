@@ -172,11 +172,20 @@ class BridgeRunnerActivity : BaseActivity() {
         if (binding.vpsStatus.text != vpsText) binding.vpsStatus.text = vpsText
 
         val adbAddress = TransportService.getAdbListenAddress()
-        val hasCommand = adbAddress.isNotEmpty()
-        val adbText = if (hasCommand) {
-            getString(R.string.runner_adb_command, adbAddress)
-        } else {
-            getString(R.string.runner_tailscale_waiting)
+        val localAddress = TransportService.getLocalAdbListenAddress()
+        val hasCommand = adbAddress.isNotEmpty() || localAddress.isNotEmpty()
+        val adbText = buildString {
+            if (adbAddress.isNotEmpty()) {
+                append(getString(R.string.runner_adb_command, adbAddress))
+            } else {
+                append(getString(R.string.runner_tailscale_waiting))
+            }
+            if (localAddress.isNotEmpty()) {
+                append("\nLocal: adb forward tcp:15555 tcp:")
+                append(localAddress.substringAfter(':'))
+                append(" && adb connect ")
+                append(localAddress)
+            }
         }
         if (binding.adbStatus.text.toString() != adbText) {
             binding.adbStatus.typeface = if (hasCommand) Typeface.MONOSPACE else Typeface.DEFAULT

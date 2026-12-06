@@ -1,6 +1,7 @@
 #include "Utils/SfiAudit.h"
 #include "Log.h"
 #include "Utils/RawSyscall.h"
+#include "Utils/SafeThreadState.h"
 
 #include <atomic>
 #include <cstring>
@@ -76,6 +77,7 @@ std::atomic<uint64_t> g_first_hook_bypass_ns{0};
 std::atomic<uint64_t> g_first_raw_mem_scan_ns{0};
 std::atomic<uint64_t> g_first_critical_leak_ns{0};
 std::atomic<uint64_t> g_critical_leak_count{0};
+std::atomic<uint64_t> g_user_va_mask{0x0000FFFFFFFFFFFFULL};
 
 std::atomic<uint64_t> g_category_counts[static_cast<size_t>(SfiCategory::kCount)]{};
 std::atomic<uint64_t> g_layer_counts[static_cast<size_t>(SfiLayer::kCount)]{};
@@ -89,8 +91,6 @@ ModuleTable g_mod_tables[kModuleSlots];
 std::atomic<uint32_t> g_mod_readers[kModuleSlots]{};
 std::atomic<int> g_active_mod_idx{0};
 std::mutex g_mod_mutex;
-
-thread_local bool t_in_audit = false;
 
 class ScopedModTable {
 public:
@@ -257,26 +257,22 @@ void formatEventJson(const SfiEvent &ev, SafeJsonBuf &w) {
     w.putJsonStr(SfiAudit::severityName(ev.severity));
     w.putRaw(",\"syscallNr\":");
     w.putInt(ev.syscallNr);
+    char hexBuf[24];
+    SafeJsonBuf hb{hexBuf, sizeof(hexBuf)};
+    hb.putHex(static_cast<uint64_t>(ev.callerPc));
+    hexBuf[hb.pos] = '\0';
     w.putRaw(",\"callerPc\":");
-    w.putJsonStr([&]() -> const char * {
-        static thread_local char hexBuf[24];
-        SafeJsonBuf hb{hexBuf, sizeof(hexBuf)};
-        hb.putHex(static_cast<uint64_t>(ev.callerPc));
-        hexBuf[hb.pos] = '\0';
-        return hexBuf;
-    }());
+    w.putJsonStr(hexBuf);
     w.putRaw(",\"callerModule\":");
     w.putJsonStr(ev.callerModule);
     w.putRaw(",\"callerOffset\":");
     w.putUint(static_cast<uint64_t>(ev.callerOffset));
+    char addrBuf[24];
+    SafeJsonBuf ab{addrBuf, sizeof(addrBuf)};
+    ab.putHex(static_cast<uint64_t>(ev.targetAddr));
+    addrBuf[ab.pos] = '\0';
     w.putRaw(",\"targetAddr\":");
-    w.putJsonStr([&]() -> const char * {
-        static thread_local char addrBuf[24];
-        SafeJsonBuf ab{addrBuf, sizeof(addrBuf)};
-        ab.putHex(static_cast<uint64_t>(ev.targetAddr));
-        addrBuf[ab.pos] = '\0';
-        return addrBuf;
-    }());
+    w.putJsonStr(addrBuf);
     w.putRaw(",\"targetLen\":");
     w.putUint(static_cast<uint64_t>(ev.targetLen));
     w.putRaw(",\"target\":");
@@ -291,7 +287,7 @@ void formatEventJson(const SfiEvent &ev, SafeJsonBuf &w) {
 uintptr_t stripPacPtr(uintptr_t ptr) {
 #if defined(__aarch64__)
     if ((ptr & (1ULL << 55)) == 0) {
-        return ptr & 0x0000FFFFFFFFFFFFULL;
+        return ptr & g_user_va_mask.load(std::memory_order_acquire);
     }
 #endif
     return ptr;
@@ -566,7 +562,25 @@ void SfiAudit::refreshModuleTable(const SfiModuleRange *ranges, size_t count) {
     if (count > 0) {
         memcpy(g_mod_tables[next].ranges, ranges, count * sizeof(SfiModuleRange));
     }
+    uint64_t maxEnd = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(ranges[i].name, "[vsyscall]") != 0 && ranges[i].end > maxEnd) {
+            maxEnd = static_cast<uint64_t>(ranges[i].end);
+        }
+    }
+    if (maxEnd > 0) {
+        uint64_t hi = maxEnd - 1;
+        uint64_t vaMask = 0x0000007FFFFFFFFFULL;
+        while (vaMask < hi && vaMask < 0x0000FFFFFFFFFFFFULL) {
+            vaMask = (vaMask << 1) | 1ULL;
+        }
+        g_user_va_mask.store(vaMask, std::memory_order_release);
+    }
     g_active_mod_idx.store(next, std::memory_order_release);
+}
+
+uintptr_t SfiAudit::stripPac(uintptr_t ptr) {
+    return stripPacPtr(ptr);
 }
 
 bool SfiAudit::resolveCaller(
@@ -576,6 +590,7 @@ bool SfiAudit::resolveCaller(
         uintptr_t &offsetOut,
         bool &isHostOut,
         bool &isSystemOut) {
+    pc = stripPacPtr(pc);
     offsetOut = 0;
     isHostOut = false;
     isSystemOut = false;
@@ -603,6 +618,7 @@ bool SfiAudit::resolveCaller(
 }
 
 bool SfiAudit::isCallerHost(uintptr_t pc) {
+    pc = stripPacPtr(pc);
     if (pc == 0) return false;
     ScopedModTable guard;
     const ModuleTable &tbl = guard.get();
@@ -616,6 +632,7 @@ bool SfiAudit::isCallerHost(uintptr_t pc) {
 }
 
 bool SfiAudit::isCallerSystemOrHost(uintptr_t pc) {
+    pc = stripPacPtr(pc);
     if (pc == 0) return false;
     ScopedModTable guard;
     const ModuleTable &tbl = guard.get();
@@ -717,7 +734,12 @@ void SfiAudit::recordEventWithBacktrace(
         const char *target,
         const char *detail,
         const char *backtrace) {
-    if (!g_enabled.load(std::memory_order_acquire) || t_in_audit) {
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        return;
+    }
+    SafeThreadState::ScopedSlot slotGuard;
+    SafeThreadSlot *tSlot = slotGuard.get();
+    if (tSlot != nullptr && tSlot->flags.inAudit != 0) {
         return;
     }
     // This path can run inside a signal handler on the thread holding the lock.
@@ -727,7 +749,15 @@ void SfiAudit::recordEventWithBacktrace(
         return;
     }
     if (!isEnabled()) return;
-    t_in_audit = true;
+    struct AuditFlagGuard {
+        SafeThreadSlot *s;
+        explicit AuditFlagGuard(SafeThreadSlot *slot) : s(slot) {
+            if (s) s->flags.inAudit = 1;
+        }
+        ~AuditFlagGuard() {
+            if (s) s->flags.inAudit = 0;
+        }
+    } auditGuard(tSlot);
 
     uint64_t seq = g_next_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
     uint64_t tsNs = monotonicNs();
@@ -750,6 +780,7 @@ void SfiAudit::recordEventWithBacktrace(
     }
 
     SfiEvent ev{};
+    callerPc = stripPacPtr(callerPc);
     ev.seq = seq;
     ev.timestampNs = tsNs;
     ev.tid = static_cast<int32_t>(RawSyscall::syscall6(__NR_gettid));
@@ -779,8 +810,6 @@ void SfiAudit::recordEventWithBacktrace(
         w.finishLine();
         RawSyscall::syscall6(__NR_write, fd, reinterpret_cast<long>(line), static_cast<long>(w.pos));
     }
-
-    t_in_audit = false;
 }
 
 void SfiAudit::recordCriticalHostLeak(

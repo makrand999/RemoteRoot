@@ -5,6 +5,7 @@
 #include "PltHook.h"
 #include "Utils/AntiDetection.h"
 #include "Utils/RawSyscall.h"
+#include "Utils/SafeThreadState.h"
 #include "Utils/SfiAudit.h"
 
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -31,19 +33,24 @@
 
 namespace {
 
-thread_local bool t_in_hook = false;
+inline bool isInHook() {
+    SafeThreadSlot *s = SafeThreadState::findCurrent();
+    return s != nullptr && s->flags.inHook != 0;
+}
 
 struct HookGuard {
+    SafeThreadSlot *slot;
     bool active;
-    HookGuard() : active(!t_in_hook) {
+    HookGuard() : slot(SafeThreadState::acquire()), active(slot != nullptr && slot->flags.inHook == 0) {
         if (active) {
-            t_in_hook = true;
+            slot->flags.inHook = 1;
         }
     }
     ~HookGuard() {
-        if (active) {
-            t_in_hook = false;
+        if (active && slot != nullptr) {
+            slot->flags.inHook = 0;
         }
+        SafeThreadState::release(slot);
     }
 };
 
@@ -63,7 +70,7 @@ bool isBlockedPathWithErrno(const char *pathname, int dirfd, int &errnoOut) {
     if (!pathname) {
         return false;
     }
-    if (t_in_hook) {
+    if (isInHook()) {
         return isBlockedOverlay(pathname);
     }
     HookGuard guard;
@@ -190,7 +197,7 @@ bool isBlockedPath(const char *pathname, int dirfd = AT_FDCWD, uintptr_t callerP
 }
 
 const char *redirectAbsOrPass(const char *pathname, std::string &scratch, uintptr_t callerPc = 0) {
-    if (!pathname || pathname[0] != '/' || t_in_hook) {
+    if (!pathname || pathname[0] != '/' || isInHook()) {
         return pathname;
     }
     HookGuard guard;
@@ -205,7 +212,7 @@ const char *redirectAtOrPass(
         std::string &scratch,
         std::string *resolvedOut = nullptr,
         uintptr_t callerPc = 0) {
-    if (!pathname || t_in_hook) {
+    if (!pathname || isInHook()) {
         return pathname;
     }
     if (pathname[0] == '/') {
@@ -214,7 +221,7 @@ const char *redirectAtOrPass(
         }
         return redirectAbsOrPass(pathname, scratch, callerPc);
     }
-    if (dirfd == AT_FDCWD || dirfd < 0 || pathname[0] == '\0') {
+    if ((dirfd != AT_FDCWD && dirfd < 0) || pathname[0] == '\0') {
         return pathname;
     }
     HookGuard guard;
@@ -370,10 +377,18 @@ int (*orig_statfs)(const char *path, struct statfs *buf) = nullptr;
 int (*orig_statfs64)(const char *path, struct statfs64 *buf) = nullptr;
 int (*orig_statvfs)(const char *path, struct statvfs *buf) = nullptr;
 char *(*orig_realpath)(const char *path, char *resolved_path) = nullptr;
+char *(*orig_realpath_chk)(const char *path, char *resolved_path, size_t resolved_len) = nullptr;
 char *(*orig_getcwd)(char *buf, size_t size) = nullptr;
+char *(*orig_getcwd_chk)(char *buf, size_t len, size_t buflen) = nullptr;
 uid_t (*orig_getuid)(void) = nullptr;
 uid_t (*orig_geteuid)(void) = nullptr;
 int (*orig_getresuid)(uid_t *ruid, uid_t *euid, uid_t *suid) = nullptr;
+gid_t (*orig_getgid)(void) = nullptr;
+gid_t (*orig_getegid)(void) = nullptr;
+int (*orig_getresgid)(gid_t *rgid, gid_t *egid, gid_t *sgid) = nullptr;
+int (*orig_fstatfs)(int fd, struct statfs *buf) = nullptr;
+int (*orig_fstatfs64)(int fd, struct statfs64 *buf) = nullptr;
+int (*orig_getsockopt)(int sockfd, int level, int optname, void *optval, socklen_t *optlen) = nullptr;
 pid_t (*orig_getppid)(void) = nullptr;
 ssize_t (*orig_getxattr)(const char *path, const char *name, void *value, size_t size) = nullptr;
 ssize_t (*orig_lgetxattr)(const char *path, const char *name, void *value, size_t size) = nullptr;
@@ -533,21 +548,23 @@ FILE *new_fopen64(const char *pathname, const char *mode) {
 }
 
 FILE *new_freopen(const char *pathname, const char *mode, FILE *stream) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return nullptr;
     }
     std::string scratch;
-    const char *effective = redirectAbsOrPass(pathname, scratch);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
     SeccompHook::ScopedTrustedGate gate;
     return orig_freopen(effective, mode, stream);
 }
 
 FILE *new_freopen64(const char *pathname, const char *mode, FILE *stream) {
-    if (isBlockedPath(pathname)) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(pathname, AT_FDCWD, callerPc)) {
         return nullptr;
     }
     std::string scratch;
-    const char *effective = redirectAbsOrPass(pathname, scratch);
+    const char *effective = redirectAbsOrPass(pathname, scratch, callerPc);
     SeccompHook::ScopedTrustedGate gate;
     return orig_freopen64(effective, mode, stream);
 }
@@ -640,13 +657,19 @@ int new_lstat64(const char *pathname, struct stat64 *statbuf) {
 
 int new_fstat(int fd, struct stat *statbuf) {
     int ret = orig_fstat(fd, statbuf);
-    if (ret == 0) spoofStatUid(statbuf);
+    if (ret == 0) {
+        spoofStatUid(statbuf);
+        if (statbuf && IO::isProcSpoofFd(fd)) statbuf->st_size = 0;
+    }
     return ret;
 }
 
 int new_fstat64(int fd, struct stat64 *statbuf) {
     int ret = orig_fstat64(fd, statbuf);
-    if (ret == 0) spoofStatUid(statbuf);
+    if (ret == 0) {
+        spoofStatUid(statbuf);
+        if (statbuf && IO::isProcSpoofFd(fd)) statbuf->st_size = 0;
+    }
     return ret;
 }
 
@@ -699,90 +722,103 @@ int new_statx(int dirfd, const char *pathname, int flags, unsigned int mask, str
 }
 
 int new_mkdir(const char *pathname, mode_t mode) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_mkdir(redirectAbsOrPass(pathname, scratch), mode);
+    return orig_mkdir(redirectAbsOrPass(pathname, scratch, callerPc), mode);
 }
 
 int new_mkdirat(int dirfd, const char *pathname, mode_t mode) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_mkdirat(dirfd, redirectAtOrPass(dirfd, pathname, scratch), mode);
+    return orig_mkdirat(dirfd, redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc), mode);
 }
 
 int new_rmdir(const char *pathname) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_rmdir(redirectAbsOrPass(pathname, scratch));
+    return orig_rmdir(redirectAbsOrPass(pathname, scratch, callerPc));
 }
 
 int new_unlink(const char *pathname) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_unlink(redirectAbsOrPass(pathname, scratch));
+    return orig_unlink(redirectAbsOrPass(pathname, scratch, callerPc));
 }
 
 int new_unlinkat(int dirfd, const char *pathname, int flags) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_unlinkat(dirfd, redirectAtOrPass(dirfd, pathname, scratch), flags);
+    return orig_unlinkat(dirfd, redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc), flags);
 }
 
 int new_remove(const char *pathname) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_remove(redirectAbsOrPass(pathname, scratch));
+    return orig_remove(redirectAbsOrPass(pathname, scratch, callerPc));
 }
 
 int new_rename(const char *oldpath, const char *newpath) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch1;
     std::string scratch2;
     return orig_rename(
-            redirectAbsOrPass(oldpath, scratch1),
-            redirectAbsOrPass(newpath, scratch2));
+            redirectAbsOrPass(oldpath, scratch1, callerPc),
+            redirectAbsOrPass(newpath, scratch2, callerPc));
 }
 
 int new_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch1;
     std::string scratch2;
     return orig_renameat(
-            olddirfd, redirectAtOrPass(olddirfd, oldpath, scratch1),
-            newdirfd, redirectAtOrPass(newdirfd, newpath, scratch2));
+            olddirfd, redirectAtOrPass(olddirfd, oldpath, scratch1, nullptr, callerPc),
+            newdirfd, redirectAtOrPass(newdirfd, newpath, scratch2, nullptr, callerPc));
 }
 
 int new_renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch1;
     std::string scratch2;
     return orig_renameat2(
-            olddirfd, redirectAtOrPass(olddirfd, oldpath, scratch1),
-            newdirfd, redirectAtOrPass(newdirfd, newpath, scratch2), flags);
+            olddirfd, redirectAtOrPass(olddirfd, oldpath, scratch1, nullptr, callerPc),
+            newdirfd, redirectAtOrPass(newdirfd, newpath, scratch2, nullptr, callerPc), flags);
 }
 
 int new_link(const char *oldpath, const char *newpath) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch1;
     std::string scratch2;
     return orig_link(
-            redirectAbsOrPass(oldpath, scratch1),
-            redirectAbsOrPass(newpath, scratch2));
+            redirectAbsOrPass(oldpath, scratch1, callerPc),
+            redirectAbsOrPass(newpath, scratch2, callerPc));
 }
 
 int new_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch1;
     std::string scratch2;
     return orig_linkat(
-            olddirfd, redirectAtOrPass(olddirfd, oldpath, scratch1),
-            newdirfd, redirectAtOrPass(newdirfd, newpath, scratch2), flags);
+            olddirfd, redirectAtOrPass(olddirfd, oldpath, scratch1, nullptr, callerPc),
+            newdirfd, redirectAtOrPass(newdirfd, newpath, scratch2, nullptr, callerPc), flags);
 }
 
 int new_symlink(const char *target, const char *linkpath) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch1;
     std::string scratch2;
     return orig_symlink(
-            redirectAbsOrPass(target, scratch1),
-            redirectAbsOrPass(linkpath, scratch2));
+            redirectAbsOrPass(target, scratch1, callerPc),
+            redirectAbsOrPass(linkpath, scratch2, callerPc));
 }
 
 int new_symlinkat(const char *target, int newdirfd, const char *linkpath) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch1;
     std::string scratch2;
     return orig_symlinkat(
-            redirectAbsOrPass(target, scratch1),
+            redirectAbsOrPass(target, scratch1, callerPc),
             newdirfd,
-            redirectAtOrPass(newdirfd, linkpath, scratch2));
+            redirectAtOrPass(newdirfd, linkpath, scratch2, nullptr, callerPc));
 }
 
 ssize_t copyMappedReadlink(const char *mapped, char *buf, size_t bufsiz) {
@@ -793,7 +829,7 @@ ssize_t copyMappedReadlink(const char *mapped, char *buf, size_t bufsiz) {
 }
 
 ssize_t reverseMapReadlinkBuf(const char *pathname, ssize_t ret, char *buf, size_t bufsiz) {
-    if (ret <= 0 || buf == nullptr || bufsiz == 0 || t_in_hook) {
+    if (ret <= 0 || buf == nullptr || bufsiz == 0 || isInHook()) {
         return ret;
     }
     size_t copyLen = static_cast<size_t>(ret);
@@ -888,28 +924,33 @@ ssize_t new_readlinkat_chk(int dirfd, const char *pathname, char *buf, size_t le
 }
 
 int new_chmod(const char *pathname, mode_t mode) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_chmod(redirectAbsOrPass(pathname, scratch), mode);
+    return orig_chmod(redirectAbsOrPass(pathname, scratch, callerPc), mode);
 }
 
 int new_fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_fchmodat(dirfd, redirectAtOrPass(dirfd, pathname, scratch), mode, flags);
+    return orig_fchmodat(dirfd, redirectAtOrPass(dirfd, pathname, scratch, nullptr, callerPc), mode, flags);
 }
 
 int new_truncate(const char *pathname, off_t length) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_truncate(redirectAbsOrPass(pathname, scratch), length);
+    return orig_truncate(redirectAbsOrPass(pathname, scratch, callerPc), length);
 }
 
 int new_truncate64(const char *pathname, off64_t length) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_truncate64(redirectAbsOrPass(pathname, scratch), length);
+    return orig_truncate64(redirectAbsOrPass(pathname, scratch, callerPc), length);
 }
 
 int new_chdir(const char *pathname) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     std::string scratch;
-    return orig_chdir(redirectAbsOrPass(pathname, scratch));
+    return orig_chdir(redirectAbsOrPass(pathname, scratch, callerPc));
 }
 
 DIR *new_opendir(const char *name) {
@@ -937,7 +978,7 @@ DIR *new_opendir(const char *name) {
 
 DIR *new_fdopendir(int fd) {
     DIR *d = orig_fdopendir ? orig_fdopendir(fd) : nullptr;
-    if (d && fd >= 0 && !t_in_hook) {
+    if (d && fd >= 0 && !isInHook()) {
         HookGuard guard;
         char resolvedBuf[PATH_MAX];
         const char *full = IO::resolveAtPathSafe(fd, ".", resolvedBuf, sizeof(resolvedBuf));
@@ -953,7 +994,7 @@ struct dirent *new_readdir(DIR *dirp) {
     bool tracked = isTrackedProcDir(dirp);
     for (;;) {
         struct dirent *entry = orig_readdir(dirp);
-        if (!entry || !tracked || t_in_hook) {
+        if (!entry || !tracked || isInHook()) {
             return entry;
         }
         HookGuard guard;
@@ -968,7 +1009,7 @@ struct dirent64 *new_readdir64(DIR *dirp) {
     bool tracked = isTrackedProcDir(dirp);
     for (;;) {
         struct dirent64 *entry = orig_readdir64(dirp);
-        if (!entry || !tracked || t_in_hook) {
+        if (!entry || !tracked || isInHook()) {
             return entry;
         }
         HookGuard guard;
@@ -985,7 +1026,7 @@ int new_closedir(DIR *dirp) {
 
 template <typename DirentT>
 int filterProcScandirList(const char *dirPath, DirentT ***namelist, int ret) {
-    if (ret <= 0 || !namelist || !*namelist || !isProcRootDirPath(dirPath) || t_in_hook) {
+    if (ret <= 0 || !namelist || !*namelist || !isProcRootDirPath(dirPath) || isInHook()) {
         return ret;
     }
     HookGuard guard;
@@ -1049,7 +1090,29 @@ int new_statfs(const char *path, struct statfs *buf) {
                 SfiSeverity::kProbe, callerPc, -1, 0, 0, path, "statfs_probe");
     }
     SeccompHook::ScopedTrustedGate gate;
-    return orig_statfs ? orig_statfs(effective, buf) : -1;
+    int ret = orig_statfs ? orig_statfs(effective, buf) : -1;
+    if (ret == 0 && buf && path && strncmp(path, "/proc/", 6) == 0 && effective != path) {
+        buf->f_type = 0x9fa0; // PROC_SUPER_MAGIC
+    }
+    return ret;
+}
+
+int new_fstatfs(int fd, struct statfs *buf) {
+    SeccompHook::ScopedTrustedGate gate;
+    int ret = orig_fstatfs ? orig_fstatfs(fd, buf) : -1;
+    if (ret == 0 && buf && IO::isProcSpoofFd(fd)) {
+        buf->f_type = 0x9fa0; // PROC_SUPER_MAGIC
+    }
+    return ret;
+}
+
+int new_fstatfs64(int fd, struct statfs64 *buf) {
+    SeccompHook::ScopedTrustedGate gate;
+    int ret = orig_fstatfs64 ? orig_fstatfs64(fd, buf) : -1;
+    if (ret == 0 && buf && IO::isProcSpoofFd(fd)) {
+        buf->f_type = 0x9fa0; // PROC_SUPER_MAGIC
+    }
+    return ret;
 }
 
 int new_statfs64(const char *path, struct statfs64 *buf) {
@@ -1086,6 +1149,33 @@ int new_statvfs(const char *path, struct statvfs *buf) {
     return orig_statvfs ? orig_statvfs(effective, buf) : -1;
 }
 
+char *reverseMapPathResult(char *res, bool allocIfNull, size_t maxBufSize, uintptr_t callerPc, const char *detailTag) {
+    if (res == nullptr || isInHook()) {
+        return res;
+    }
+    HookGuard guard;
+    if (SfiAudit::isEnabled() && IO::containsHostLeakMarker(res) && !SfiAudit::isCallerSystemOrHost(callerPc)) {
+        SfiAudit::recordEvent(
+                SfiLayer::kPlt, SfiCategory::kProcInfo, SfiAction::kSpoofed,
+                SfiSeverity::kProbe, callerPc, -1, 0, 0, res, detailTag);
+    }
+    std::string revScratch;
+    const char *mappedBack = IO::reverseMapPath(res, revScratch);
+    if (mappedBack != res) {
+        if (allocIfNull) {
+            char *dup = strdup(mappedBack);
+            if (dup != nullptr) {
+                free(res);
+                return dup;
+            }
+        } else if (maxBufSize > 0) {
+            strncpy(res, mappedBack, maxBufSize - 1);
+            res[maxBufSize - 1] = '\0';
+        }
+    }
+    return res;
+}
+
 char *new_realpath(const char *path, char *resolved_path) {
     uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if (isBlockedPath(path, AT_FDCWD, callerPc)) {
@@ -1098,46 +1188,42 @@ char *new_realpath(const char *path, char *resolved_path) {
         SeccompHook::ScopedTrustedGate gate;
         res = orig_realpath(effective, resolved_path);
     }
-    if (res != nullptr && path != nullptr && !t_in_hook) {
-        HookGuard guard;
-        std::string revScratch;
-        const char *mappedBack = IO::reverseMapPath(res, revScratch);
-        if (mappedBack != res) {
-            if (resolved_path == nullptr) {
-                char *dup = strdup(mappedBack);
-                if (dup != nullptr) {
-                    free(res);
-                    return dup;
-                }
-            } else {
-                strncpy(resolved_path, mappedBack, PATH_MAX - 1);
-                resolved_path[PATH_MAX - 1] = '\0';
-            }
-        }
+    if (path != nullptr) {
+        return reverseMapPathResult(res, resolved_path == nullptr, PATH_MAX, callerPc, "realpath_reverse");
+    }
+    return res;
+}
+
+char *new_realpath_chk(const char *path, char *resolved_path, size_t resolved_len) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (isBlockedPath(path, AT_FDCWD, callerPc)) {
+        return nullptr;
+    }
+    std::string scratch;
+    const char *effective = redirectAbsOrPass(path, scratch, callerPc);
+    char *res;
+    {
+        SeccompHook::ScopedTrustedGate gate;
+        res = orig_realpath_chk(effective, resolved_path, resolved_len);
+    }
+    if (path != nullptr) {
+        return reverseMapPathResult(
+                res, resolved_path == nullptr, resolved_len > 0 ? resolved_len : PATH_MAX,
+                callerPc, "realpath_chk_reverse");
     }
     return res;
 }
 
 char *new_getcwd(char *buf, size_t size) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     char *res = orig_getcwd(buf, size);
-    if (res != nullptr && !t_in_hook) {
-        HookGuard guard;
-        std::string revScratch;
-        const char *mappedBack = IO::reverseMapPath(res, revScratch);
-        if (mappedBack != res) {
-            if (buf == nullptr) {
-                char *dup = strdup(mappedBack);
-                if (dup != nullptr) {
-                    free(res);
-                    return dup;
-                }
-            } else if (size > 0) {
-                strncpy(buf, mappedBack, size - 1);
-                buf[size - 1] = '\0';
-            }
-        }
-    }
-    return res;
+    return reverseMapPathResult(res, buf == nullptr, size, callerPc, "getcwd_reverse");
+}
+
+char *new_getcwd_chk(char *buf, size_t len, size_t buflen) {
+    uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    char *res = orig_getcwd_chk(buf, len, buflen);
+    return reverseMapPathResult(res, buf == nullptr, len, callerPc, "getcwd_chk_reverse");
 }
 
 uid_t new_getuid(void) {
@@ -1163,6 +1249,48 @@ int new_getresuid(uid_t *ruid, uid_t *euid, uid_t *suid) {
         if (ruid) *ruid = static_cast<uid_t>(virtUid);
         if (euid) *euid = static_cast<uid_t>(virtUid);
         if (suid) *suid = static_cast<uid_t>(virtUid);
+    }
+    return ret;
+}
+
+gid_t new_getgid(void) {
+    int virtUid = IO::getVirtualUid();
+    if (virtUid > 0) {
+        return static_cast<gid_t>(virtUid);
+    }
+    return orig_getgid ? orig_getgid() : 0;
+}
+
+gid_t new_getegid(void) {
+    int virtUid = IO::getVirtualUid();
+    if (virtUid > 0) {
+        return static_cast<gid_t>(virtUid);
+    }
+    return orig_getegid ? orig_getegid() : 0;
+}
+
+int new_getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid) {
+    int ret = orig_getresgid ? orig_getresgid(rgid, egid, sgid) : -1;
+    int virtUid = IO::getVirtualUid();
+    if (ret == 0 && virtUid > 0) {
+        if (rgid) *rgid = static_cast<gid_t>(virtUid);
+        if (egid) *egid = static_cast<gid_t>(virtUid);
+        if (sgid) *sgid = static_cast<gid_t>(virtUid);
+    }
+    return ret;
+}
+
+int new_getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen) {
+    int ret = orig_getsockopt ? orig_getsockopt(sockfd, level, optname, optval, optlen) : -1;
+    if (ret == 0 && level == SOL_SOCKET && optname == SO_PEERCRED
+            && optval != nullptr && optlen != nullptr && *optlen >= sizeof(struct ucred)) {
+        int hostUid = IO::getHostUid();
+        int virtUid = IO::getVirtualUid();
+        if (hostUid > 0 && virtUid > 0) {
+            struct ucred *cred = static_cast<struct ucred *>(optval);
+            if (static_cast<int>(cred->uid) == hostUid) cred->uid = static_cast<uid_t>(virtUid);
+            if (static_cast<int>(cred->gid) == hostUid) cred->gid = static_cast<gid_t>(virtUid);
+        }
     }
     return ret;
 }
@@ -1374,6 +1502,9 @@ bool isSensitiveSyscallNr(long nr) {
         case __NR_statx:
 #endif
         case __NR_readlinkat:
+#ifdef __NR_getcwd
+        case __NR_getcwd:
+#endif
         case __NR_mincore:
         case __NR_msync:
         case __NR_madvise:
@@ -1439,7 +1570,7 @@ long new_syscall(long number, ...) {
     uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     bool writeProbe = (number == __NR_write && SfiAudit::isEnabled() && a2 > 0
             && IO::overlapsHiddenRange(static_cast<uintptr_t>(a1), static_cast<size_t>(a2)));
-    if (!t_in_hook && !SfiAudit::isCallerHost(callerPc) && (isSensitiveSyscallNr(number) || writeProbe)) {
+    if (!isInHook() && !SfiAudit::isCallerHost(callerPc) && (isSensitiveSyscallNr(number) || writeProbe)) {
         HookGuard guard;
         if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
             SfiAudit::recordEvent(
@@ -1535,12 +1666,20 @@ void FileSystemHook::init() {
     reg("scandir64", (void *) new_scandir64, &orig_scandir64);
     reg("statfs", (void *) new_statfs, &orig_statfs);
     reg("statfs64", (void *) new_statfs64, &orig_statfs64);
+    reg("fstatfs", (void *) new_fstatfs, &orig_fstatfs);
+    reg("fstatfs64", (void *) new_fstatfs64, &orig_fstatfs64);
     reg("statvfs", (void *) new_statvfs, &orig_statvfs);
     reg("realpath", (void *) new_realpath, &orig_realpath);
+    reg("__realpath_chk", (void *) new_realpath_chk, &orig_realpath_chk);
     reg("getcwd", (void *) new_getcwd, &orig_getcwd);
+    reg("__getcwd_chk", (void *) new_getcwd_chk, &orig_getcwd_chk);
     reg("getuid", (void *) new_getuid, &orig_getuid);
     reg("geteuid", (void *) new_geteuid, &orig_geteuid);
     reg("getresuid", (void *) new_getresuid, &orig_getresuid);
+    reg("getgid", (void *) new_getgid, &orig_getgid);
+    reg("getegid", (void *) new_getegid, &orig_getegid);
+    reg("getresgid", (void *) new_getresgid, &orig_getresgid);
+    reg("getsockopt", (void *) new_getsockopt, &orig_getsockopt);
     reg("getppid", (void *) new_getppid, &orig_getppid);
     reg("getxattr", (void *) new_getxattr, &orig_getxattr);
     reg("lgetxattr", (void *) new_lgetxattr, &orig_lgetxattr);

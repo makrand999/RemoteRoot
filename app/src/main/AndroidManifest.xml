@@ -42,7 +42,12 @@
             android:name=".view.fake.FollowMyLocationOverlay"
             android:exported="false" />
         <activity android:name=".view.setting.SettingActivity" />
+        <activity android:name=".view.apps.AppDetailActivity" android:exported="false" />
         <activity android:name=".view.scripts.ScriptManagerActivity" android:exported="false" />
+        <activity android:name=".view.runs.RunManagerActivity" android:exported="false" />
+        <activity android:name=".view.hooks.HookInspectorActivity" android:exported="false" />
+        <activity android:name=".view.traffic.NetworkInspectorActivity" android:exported="false" />
+        <activity android:name=".view.visualizer.RunVisualizerActivity" android:exported="false" />
         <activity android:name=".bridge.BridgeRunnerActivity" android:exported="false" />
         <activity android:name=".bridge.EnrollmentActivity" android:exported="false" />
         <service

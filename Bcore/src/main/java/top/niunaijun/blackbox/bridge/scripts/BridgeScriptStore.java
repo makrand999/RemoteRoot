@@ -154,6 +154,10 @@ public final class BridgeScriptStore {
         if (!scriptJs.trim().isEmpty()) {
             clean.put("script_js", scriptJs);
         }
+        JSONObject rawPanel = raw.optJSONObject("panel");
+        if (rawPanel != null && rawPanel.length() > 0) {
+            clean.put("panel", validatePanel(rawPanel));
+        }
         if (!dexEntryClass.isEmpty()) {
             clean.put("dex_entry_class", dexEntryClass);
         }
@@ -624,8 +628,30 @@ public final class BridgeScriptStore {
                     }
                     break;
                 }
-                case "ssl_unpin":
+                case "ssl_unpin": {
+                    break;
+                }
                 case "ssl_tap": {
+                    if (cfg.has("keylog")) {
+                        cleanCfg.put("keylog", cfg.optBoolean("keylog", true));
+                    }
+                    if (cfg.has("certs")) {
+                        cleanCfg.put("certs", cfg.optBoolean("certs", true));
+                    }
+                    JSONArray libs = cfg.optJSONArray("libraries");
+                    if (libs != null) {
+                        if (libs.length() > 16) {
+                            throw new IllegalArgumentException("ssl_tap libraries supports at most 16 entries");
+                        }
+                        JSONArray cleanLibs = new JSONArray();
+                        for (int k = 0; k < libs.length(); k++) {
+                            String libName = libs.optString(k, "").trim();
+                            if (!libName.isEmpty() && libName.length() <= 128) {
+                                cleanLibs.put(libName);
+                            }
+                        }
+                        cleanCfg.put("libraries", cleanLibs);
+                    }
                     break;
                 }
                 default:
@@ -674,6 +700,11 @@ public final class BridgeScriptStore {
         }
         if (!script.optString("dex_entry_class", "").isEmpty()) {
             caps.add("dex");
+        }
+        JSONObject panel = script.optJSONObject("panel");
+        if (panel != null && ((panel.optJSONArray("actions") != null && panel.optJSONArray("actions").length() > 0)
+                || (panel.optJSONArray("metrics") != null && panel.optJSONArray("metrics").length() > 0))) {
+            caps.add("panel");
         }
         JSONArray arr = new JSONArray();
         for (String c : caps) arr.put(c);
@@ -878,6 +909,8 @@ public final class BridgeScriptStore {
                     f.delete();
                 }
             }
+            deleteRecursive(new File(scriptsDir(context), "libs"));
+            deleteRecursive(new File(scriptsDir(context), "assets"));
             writeJson(scriptsDir(context), SCRIPTS_FILE, new JSONObject().put("scripts", new JSONArray()));
             return new JSONObject().put("deleted", true).put("script_count", 0);
         }
@@ -895,6 +928,8 @@ public final class BridgeScriptStore {
             }
         }
         new AtomicFile(new File(dexDir(context), id + ".dex")).delete();
+        deleteRecursive(pluginLibsDir(context, id));
+        deleteRecursive(pluginAssetsDir(context, id));
         writeJson(scriptsDir(context), SCRIPTS_FILE, new JSONObject().put("scripts", updated));
         return new JSONObject()
                 .put("deleted", removed)
@@ -932,6 +967,270 @@ public final class BridgeScriptStore {
             }
         }
         return bundle;
+    }
+
+    private static JSONObject validatePanel(JSONObject rawPanel) throws Exception {
+        JSONObject out = new JSONObject();
+        String title = rawPanel.optString("title", "").trim();
+        if (title.length() > 80) title = title.substring(0, 80);
+        if (!title.isEmpty()) out.put("title", title);
+
+        JSONArray rawMetrics = rawPanel.optJSONArray("metrics");
+        if (rawMetrics != null) {
+            JSONArray metrics = new JSONArray();
+            for (int i = 0; i < Math.min(rawMetrics.length(), 16); i++) {
+                JSONObject m = rawMetrics.optJSONObject(i);
+                if (m == null) continue;
+                String key = m.optString("key", "").trim();
+                if (!SETTING_KEY_PATTERN.matcher(key).matches()) {
+                    throw new IllegalArgumentException("Invalid panel metric key: " + key);
+                }
+                String label = m.optString("label", key).trim();
+                if (label.length() > 64) label = label.substring(0, 64);
+                metrics.put(new JSONObject().put("key", key).put("label", label));
+            }
+            if (metrics.length() > 0) out.put("metrics", metrics);
+        }
+
+        JSONArray rawActions = rawPanel.optJSONArray("actions");
+        if (rawActions != null) {
+            JSONArray actions = new JSONArray();
+            Set<String> seenActionIds = new HashSet<>();
+            for (int i = 0; i < Math.min(rawActions.length(), 24); i++) {
+                JSONObject a = rawActions.optJSONObject(i);
+                if (a == null) throw new IllegalArgumentException("panel.actions entry must be an object");
+                String aid = a.optString("id", "").trim();
+                if (!BridgeHookStore.isValidId(aid)) {
+                    throw new IllegalArgumentException("Invalid panel action id: " + aid);
+                }
+                if (!seenActionIds.add(aid)) {
+                    throw new IllegalArgumentException("Duplicate panel action id: " + aid);
+                }
+                String label = a.optString("label", aid).trim();
+                if (label.isEmpty()) label = aid;
+                if (label.length() > 64) label = label.substring(0, 64);
+                String desc = a.optString("description", "").trim();
+                if (desc.length() > 200) desc = desc.substring(0, 200);
+                JSONObject cleanAct = new JSONObject()
+                        .put("id", aid)
+                        .put("label", label);
+                if (!desc.isEmpty()) cleanAct.put("description", desc);
+                String aJs = a.optString("script_js", "");
+                if (!aJs.trim().isEmpty()) {
+                    if (aJs.length() > 32768) {
+                        throw new IllegalArgumentException("panel action script_js too large: " + aid);
+                    }
+                    cleanAct.put("script_js", aJs);
+                }
+                JSONArray params = a.optJSONArray("params");
+                if (params != null && params.length() > 0) {
+                    cleanAct.put("params", validateSettingsSchema(params));
+                }
+                actions.put(cleanAct);
+            }
+            if (actions.length() > 0) out.put("actions", actions);
+        }
+        return out;
+    }
+
+    public static File pluginLibsDir(Context context, String id) {
+        return new File(new File(scriptsDir(context), "libs"), id);
+    }
+
+    public static File pluginAssetsDir(Context context, String id) {
+        return new File(new File(scriptsDir(context), "assets"), id);
+    }
+
+    public static File pluginDataDir(Context context, String id) {
+        File dir = new File(new File(scriptsDir(context), "data"), id);
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    public static File resolveNativeLibrary(Context context, String id, String libName) {
+        if (!BridgeHookStore.isValidId(id) || libName == null || libName.trim().isEmpty()) {
+            return null;
+        }
+        String fileName = libName.trim();
+        if (!fileName.endsWith(".so")) {
+            fileName = (fileName.startsWith("lib") ? fileName : "lib" + fileName) + ".so";
+        }
+        if (fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")) {
+            return null;
+        }
+        File root = pluginLibsDir(context, id);
+        if (!root.isDirectory()) return null;
+        for (String abi : android.os.Build.SUPPORTED_ABIS) {
+            File candidate = new File(new File(root, abi), fileName);
+            if (candidate.isFile()) return candidate;
+        }
+        File flat = new File(root, fileName);
+        return flat.isFile() ? flat : null;
+    }
+
+    private static boolean isSafeRelativeZipPath(String rel) {
+        if (rel == null || rel.isEmpty() || rel.startsWith("/") || rel.contains("..")) return false;
+        for (int i = 0; i < rel.length(); i++) {
+            char c = rel.charAt(i);
+            if (c == '\\' || c == '\0') return false;
+        }
+        return true;
+    }
+
+    private static void deleteRecursive(File target) {
+        if (target == null || !target.exists()) return;
+        if (target.isDirectory()) {
+            File[] children = target.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursive(child);
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        target.delete();
+    }
+
+    public static synchronized JSONObject installZipBundle(Context context, byte[] zipBytes) throws Exception {
+        if (zipBytes == null || zipBytes.length == 0) {
+            throw new IllegalArgumentException("Empty ZIP bundle");
+        }
+        final int maxZipBytes = 16 * 1024 * 1024;
+        if (zipBytes.length > maxZipBytes) {
+            throw new IllegalArgumentException("ZIP bundle too large (max 16 MiB)");
+        }
+        byte[] manifestBytes = null;
+        byte[] jsBytes = null;
+        byte[] dexBytes = null;
+        java.util.Map<String, byte[]> nativeLibs = new java.util.LinkedHashMap<>();
+        java.util.Map<String, byte[]> assetFiles = new java.util.LinkedHashMap<>();
+        try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(zipBytes))) {
+            java.util.zip.ZipEntry entry;
+            int entries = 0;
+            while ((entry = zis.getNextEntry()) != null) {
+                if (++entries > 128) throw new IllegalArgumentException("Too many entries in plugin ZIP");
+                if (entry.isDirectory()) continue;
+                String name = entry.getName().replace('\\', '/');
+                while (name.startsWith("./")) name = name.substring(2);
+                String base = name.contains("/") ? name.substring(name.lastIndexOf('/') + 1) : name;
+                byte[] data = readBoundedZipEntry(zis, 8 * 1024 * 1024);
+                if ("plugin.json".equalsIgnoreCase(base) || "manifest.json".equalsIgnoreCase(base)
+                        || "script.json".equalsIgnoreCase(base) || base.endsWith(".bbscript.json")) {
+                    if (manifestBytes == null || "plugin.json".equalsIgnoreCase(base)) {
+                        manifestBytes = data;
+                    }
+                } else if ("script.js".equalsIgnoreCase(base) || "index.js".equalsIgnoreCase(base)
+                        || (jsBytes == null && !name.startsWith("assets/") && base.endsWith(".js"))) {
+                    jsBytes = data;
+                } else if ("classes.dex".equalsIgnoreCase(base) || (dexBytes == null && base.endsWith(".dex"))) {
+                    dexBytes = data;
+                } else if (base.endsWith(".so")) {
+                    String rel = name.startsWith("lib/") ? name.substring(4)
+                            : name.startsWith("libs/") ? name.substring(5) : base;
+                    if (isSafeRelativeZipPath(rel)) {
+                        nativeLibs.put(rel, data);
+                    }
+                } else if (name.startsWith("assets/")) {
+                    String rel = name.substring(7);
+                    if (isSafeRelativeZipPath(rel)) {
+                        assetFiles.put(rel, data);
+                    }
+                }
+            }
+        }
+        if (manifestBytes == null) {
+            throw new IllegalArgumentException("Plugin ZIP missing plugin.json");
+        }
+        String manifestStr = new String(manifestBytes, StandardCharsets.UTF_8);
+        if (manifestStr.startsWith("\uFEFF")) manifestStr = manifestStr.substring(1);
+        JSONObject spec = new JSONObject(manifestStr);
+        spec.remove("format");
+        if (jsBytes != null && !spec.has("script_js")) {
+            String jsStr = new String(jsBytes, StandardCharsets.UTF_8);
+            if (jsStr.startsWith("\uFEFF")) jsStr = jsStr.substring(1);
+            spec.put("script_js", jsStr);
+        }
+        JSONObject result = upsertScript(context, spec, dexBytes);
+        String id = result.optString("id", "");
+        if (!id.isEmpty()) {
+            File libsRoot = pluginLibsDir(context, id);
+            deleteRecursive(libsRoot);
+            if (!nativeLibs.isEmpty()) {
+                for (java.util.Map.Entry<String, byte[]> e : nativeLibs.entrySet()) {
+                    File out = new File(libsRoot, e.getKey());
+                    File parent = out.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        fos.write(e.getValue());
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    out.setReadable(true, false);
+                    //noinspection ResultOfMethodCallIgnored
+                    out.setExecutable(true, false);
+                }
+                result.put("native_lib_count", nativeLibs.size());
+            }
+            File assetsRoot = pluginAssetsDir(context, id);
+            deleteRecursive(assetsRoot);
+            if (!assetFiles.isEmpty()) {
+                for (java.util.Map.Entry<String, byte[]> e : assetFiles.entrySet()) {
+                    File out = new File(assetsRoot, e.getKey());
+                    File parent = out.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        fos.write(e.getValue());
+                    }
+                }
+                result.put("asset_count", assetFiles.size());
+            }
+        }
+        return result;
+    }
+
+    public static synchronized byte[] exportZipBundle(Context context, String id) throws Exception {
+        JSONObject script = getScript(context, id);
+        if (script == null) throw new IllegalArgumentException("Plugin not found: " + id);
+        JSONObject manifest = new JSONObject(script.toString());
+        manifest.put("format", "newblackbox.plugin.v1");
+        manifest.remove("dex_base64");
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(baos)) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("plugin.json"));
+            zos.write(manifest.toString(2).getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            if (!script.optString("dex_entry_class", "").isEmpty()) {
+                byte[] dex = readDexBytes(context, id);
+                if (dex != null) {
+                    zos.putNextEntry(new java.util.zip.ZipEntry("classes.dex"));
+                    zos.write(dex);
+                    zos.closeEntry();
+                }
+            }
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] readBoundedZipEntry(java.io.InputStream is, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        int total = 0;
+        while ((n = is.read(buf)) != -1) {
+            total += n;
+            if (total > maxBytes) throw new IllegalArgumentException("ZIP entry exceeds max size");
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
     }
 
     public static synchronized JSONObject importScriptBundle(Context context, JSONObject bundle) throws Exception {
@@ -988,8 +1287,14 @@ public final class BridgeScriptStore {
     }
 
     public static Set<String> collectStartupSignature(Context context, String packageName) {
+        return collectStartupSignatureFromArray(listScriptsForPackage(context, packageName));
+    }
+
+    public static Set<String> collectStartupSignatureFromArray(JSONArray scripts) {
         Set<String> sig = new HashSet<>();
-        JSONArray scripts = listScriptsForPackage(context, packageName);
+        if (scripts == null) {
+            return Collections.unmodifiableSet(sig);
+        }
         for (int i = 0; i < scripts.length(); i++) {
             JSONObject s = scripts.optJSONObject(i);
             if (s == null || !s.optBoolean("enabled", true)) continue;

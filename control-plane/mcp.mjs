@@ -1079,6 +1079,265 @@ export async function serveMcp(req, res, body, requestBridge) {
     allow_hooks: z.boolean().default(true),
   }, ({ lease_id, ...args }) => execSync(lease_id, 'eval_script', args, 15_000, 15_000));
 
+  tool('traffic_configure', 'Configure in-guest decrypted traffic capture: native SSL_read/SSL_write tapping, Java HTTP/OkHttp + DNS hooks, TLS 1.2/1.3 NSS keylog capture, X.509 cert extraction, SSL unpinning, and app-specific extra native SSL libraries.', {
+    lease_id: leaseIdSchema,
+    ssl_tap: z.boolean().optional(),
+    ssl_unpin: z.boolean().optional(),
+    keylog: z.boolean().optional(),
+    certs: z.boolean().optional(),
+    capture_http: z.boolean().optional(),
+    capture_dns: z.boolean().optional(),
+    libraries: z.array(z.string().min(1).max(128)).max(16).optional(),
+    clear: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'traffic_configure', args, 15_000, 15_000));
+
+  tool('traffic_read', 'Read unified decrypted traffic (native SSL + Java HTTP/DNS + script-emitted custom protocol frames), NSS keylog lines/text (for tshark decryption), custom cipher keys, X.509 certificates, and optional /proc/net socket inventory.', {
+    lease_id: leaseIdSchema,
+    limit: z.number().int().min(1).max(512).default(100),
+    clear: z.boolean().default(false),
+    include_keylog: z.boolean().default(true),
+    include_certs: z.boolean().default(true),
+    include_sockets: z.boolean().default(false),
+    protocol: z.string().max(64).optional(),
+    peer: z.string().max(128).optional(),
+    host: z.string().max(256).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'traffic_read', args, 15_000, 15_000));
+
+  tool('traffic_clear', 'Clear collected decrypted traffic, keylog lines, custom cipher keys, and certificates in the guest.', {
+    lease_id: leaseIdSchema,
+  }, ({ lease_id }) => execSync(lease_id, 'traffic_clear', {}, 15_000, 15_000));
+
+  tool('traffic_export_har', 'Export captured traffic from either a live guest or a recorded Run Bundle (run_id) as standard HAR v1.2 JSON.', {
+    lease_id: leaseIdSchema,
+    run_id: id.optional(),
+    package_name: z.string().min(1).max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+    protocol: z.string().max(64).optional(),
+    peer: z.string().max(128).optional(),
+    host: z.string().max(256).optional(),
+    save_file: z.boolean().default(true),
+    inline: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'traffic_export_har', args, 30_000, 30_000));
+
+  tool('runs_probes', 'List available Surgical Run Recorder probes (sfi_audit, logcat, crash_exit, hooks_env, network_traffic, script_events) and any saved per-app preset.', {
+    lease_id: leaseIdSchema,
+    package_name: z.string().min(1).max(160).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_probes', args, 10_000, 10_000));
+
+  tool('runs_start', 'Arm a per-app Surgical Run Session with selected probes and optionally launch the guest app. Artifacts auto-save on normal exit or crash.', {
+    lease_id: leaseIdSchema,
+    package_name: z.string().min(1).max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+    probes: z.array(z.string().min(1).max(64)).max(32).optional(),
+    probe_config: z.record(z.string(), z.unknown()).optional(),
+    label: z.string().max(200).optional(),
+    launch: z.boolean().default(true),
+    stop_existing: z.boolean().default(true),
+    save_preset: z.boolean().default(true),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_start', args, 30_000, 30_000));
+
+  tool('runs_status', 'Check currently recording Surgical Run Sessions (or check whether a specific run_id has finalized).', {
+    lease_id: leaseIdSchema,
+    run_id: id.optional(),
+    package_name: z.string().min(1).max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_status', args, 10_000, 10_000));
+
+  tool('runs_stop', 'Stop an active Surgical Run Session, finalize and save all selected probe artifacts, and optionally stop the guest app.', {
+    lease_id: leaseIdSchema,
+    run_id: id.optional(),
+    package_name: z.string().min(1).max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+    stop_app: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_stop', args, 20_000, 20_000));
+
+  tool('runs_list', 'List recorded Surgical Run Bundles (newest first) with status, duration, exit reason, enabled probes, and byte sizes.', {
+    lease_id: leaseIdSchema,
+    package_name: z.string().min(1).max(160).optional(),
+    limit: z.number().int().min(1).max(500).default(50),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_list', args, 15_000, 15_000));
+
+  tool('runs_get', 'Read full manifest, artifact inventory, exit diagnostics, SFI summary, and active hooks snapshot for a recorded run.', {
+    lease_id: leaseIdSchema,
+    run_id: id,
+    package_name: z.string().min(1).max(160).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_get', args, 15_000, 15_000));
+
+  tool('runs_query', 'Filter and query any stream inside a recorded Run Bundle (e.g. last 5000ms of sfi or logcat before crash) without pulling huge raw files.', {
+    lease_id: leaseIdSchema,
+    run_id: id,
+    package_name: z.string().min(1).max(160).optional(),
+    stream: z.string().min(1).max(64).default('timeline'),
+    category: z.string().max(128).optional(),
+    layer: z.string().max(128).optional(),
+    severity: z.string().max(32).optional(),
+    contains: z.string().max(256).optional(),
+    last_ms: z.number().int().min(0).max(86_400_000).optional(),
+    offset: z.number().int().min(0).max(10_000_000).optional(),
+    limit: z.number().int().min(1).max(1000).default(200),
+    tail: z.boolean().optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_query', args, 20_000, 20_000));
+
+  tool('runs_traffic', 'Query captured network/TLS/HTTP/DNS traffic, sockets, X.509 certs, and NSS keylog inside a recorded Run Bundle.', {
+    lease_id: leaseIdSchema,
+    run_id: id,
+    package_name: z.string().min(1).max(160).optional(),
+    protocol: z.string().max(64).optional(),
+    dir: z.string().max(32).optional(),
+    host: z.string().max(256).optional(),
+    peer: z.string().max(128).optional(),
+    method: z.string().max(16).optional(),
+    search: z.string().max(256).optional(),
+    offset: z.number().int().min(0).max(10_000_000).optional(),
+    limit: z.number().int().min(1).max(500).default(150),
+    include_aux: z.boolean().default(true),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_traffic', args, 20_000, 20_000));
+
+  tool('runs_timeline', 'Build a synchronized CLOCK_MONOTONIC cross-layer timeline merging core lifecycle, SFI syscalls, plugin/script events, network traffic, and high-signal logcat lines.', {
+    lease_id: leaseIdSchema,
+    run_id: id,
+    package_name: z.string().min(1).max(160).optional(),
+    layers: z.string().max(128).optional(),
+    severity: z.string().max(32).optional(),
+    contains: z.string().max(256).optional(),
+    include_logcat: z.boolean().default(true),
+    last_ms: z.number().int().min(0).max(86_400_000).optional(),
+    offset: z.number().int().min(0).max(10_000_000).optional(),
+    limit: z.number().int().min(1).max(1000).default(250),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_timeline', args, 20_000, 20_000));
+
+  tool('runs_maps', 'Parse /proc/<pid>/maps into aggregated ELF/.so, DEX/OAT, stack, heap, and RWX modules, optionally diffing against a baseline compare_run_id.', {
+    lease_id: leaseIdSchema,
+    run_id: id,
+    package_name: z.string().min(1).max(160).optional(),
+    compare_run_id: id.optional(),
+    compare_package_name: z.string().min(1).max(160).optional(),
+    kind: z.string().max(32).optional(),
+    filter: z.string().max(256).optional(),
+    sort: z.enum(['size', 'addr', 'rwx']).default('size'),
+    include_regions: z.boolean().default(false),
+    limit: z.number().int().min(1).max(1000).default(300),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_maps', args, 20_000, 20_000));
+
+  tool('runs_export_html', 'Generate a self-contained offline HTML Surgical Workbench report (Timeline, SFI, Maps, Network, Hooks) for a recorded Run Bundle.', {
+    lease_id: leaseIdSchema,
+    run_id: id,
+    package_name: z.string().min(1).max(160).optional(),
+    save_file: z.boolean().default(true),
+    inline: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_export_html', args, 30_000, 30_000));
+
+  tool('runs_export_zip', 'Package a recorded Run Bundle into a ZIP file for easy download/sharing.', {
+    lease_id: leaseIdSchema,
+    run_id: id,
+    package_name: z.string().min(1).max(160).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_export_zip', args, 30_000, 30_000));
+
+  tool('runs_delete', 'Delete a specific run, prune old runs keeping the latest N, delete runs older than D days, or delete all finalized runs.', {
+    lease_id: leaseIdSchema,
+    run_id: id.optional(),
+    package_name: z.string().min(1).max(160).optional(),
+    all: z.boolean().optional(),
+    force: z.boolean().optional(),
+    keep_latest: z.number().int().min(0).max(500).optional(),
+    older_than_days: z.number().int().min(0).max(3650).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_delete', args, 25_000, 25_000));
+
+  tool('hooks_inspect', 'Inspect all active built-in Java service proxies (with live hit counts), native layers (Seccomp, Linker, PLT symbols, ProxyStealthHook), dynamic hook rules, and installed plugins.', {
+    lease_id: leaseIdSchema,
+    package_name: z.string().min(1).max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+    layer: z.enum(['all', 'java', 'native']).optional(),
+    filter: z.string().max(128).optional(),
+    include_methods: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'hooks_inspect', args, 15_000, 15_000));
+
+  tool('hooks_set_builtin', 'Enable or disable a built-in BlackBox hook (Java proxy or ProxyStealthHook) per package to isolate crashes or detection triggers.', {
+    lease_id: leaseIdSchema,
+    package_name: z.string().min(1).max(160).default('*'),
+    user_id: z.number().int().min(0).max(19999).optional(),
+    hook_id: id,
+    enabled: z.boolean(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'hooks_set_builtin', args, 15_000, 15_000));
+
+  tool('plugins_install', 'Hot-install or update a Plugin Base v1 bundle (zip_base64 with plugin.json + classes.dex/script.js, or JSON bundle) without rebuilding the APK.', {
+    lease_id: leaseIdSchema,
+    zip_base64: z.string().max(4 * 1024 * 1024).optional(),
+    bundle: z.record(z.string(), z.unknown()).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'plugins_install', args, 25_000, 25_000));
+
+  tool('plugins_install_preset', 'Install a built-in Plugin Base v1 preset (such as network_inspector) for an app or globally with customizable initial settings.', {
+    lease_id: leaseIdSchema,
+    preset_id: id.default('network_inspector'),
+    package_name: z.string().min(1).max(160).default('*'),
+    enabled: z.boolean().default(true),
+    ssl_tap: z.boolean().optional(),
+    ssl_unpin: z.boolean().optional(),
+    capture_http: z.boolean().optional(),
+    capture_dns: z.boolean().optional(),
+    libraries: z.string().max(256).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'plugins_install_preset', args, 20_000, 20_000));
+
+  tool('plugins_actions', 'List all callable plugin panel actions and live metrics exposed inside the running guest app.', {
+    lease_id: leaseIdSchema,
+    plugin_id: id.optional(),
+    package_name: z.string().min(1).max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'plugins_actions', args, 10_000, 10_000));
+
+  tool('plugins_invoke', 'Headlessly invoke a plugin floating-panel action (with exact UI parity) inside the running guest app and return structured result + metrics.', {
+    lease_id: leaseIdSchema,
+    plugin_id: id,
+    action_id: id,
+    params: z.record(z.string(), z.unknown()).optional(),
+    package_name: z.string().min(1).max(160).optional(),
+    user_id: z.number().int().min(0).max(19999).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'plugins_invoke', args, 20_000, 20_000));
+
+  tool('plugins_export_zip', 'Export an installed plugin/script (manifest + optional classes.dex) as a .zip bundle.', {
+    lease_id: leaseIdSchema,
+    id,
+    include_base64: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'plugins_export_zip', args, 15_000, 15_000));
+
+  tool('runs_preset_get', 'Get the saved default Launch & Record probe preset for a package.', {
+    lease_id: leaseIdSchema,
+    package_name: z.string().min(1).max(160),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_preset_get', args, 10_000, 10_000));
+
+  tool('runs_preset_set', 'Save the default Launch & Record probe preset for a package.', {
+    lease_id: leaseIdSchema,
+    package_name: z.string().min(1).max(160),
+    probes: z.array(z.string().min(1).max(64)).max(32),
+    probe_config: z.record(z.string(), z.unknown()).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'runs_preset_set', args, 10_000, 10_000));
+
+  tool('memory_list', 'List mapped memory regions of the attached guest process.', {
+    lease_id: leaseIdSchema,
+    filter: z.string().max(128).optional(),
+    max_regions: z.number().int().min(1).max(2000).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_list', args, 15_000, 15_000));
+
+  tool('memory_dump', 'Dump a memory region of the attached guest process to a file or hex preview.', {
+    lease_id: leaseIdSchema,
+    address: z.union([z.number(), z.string()]),
+    size: z.number().int().min(1).max(16 * 1024 * 1024),
+    output_path: z.string().max(260).optional(),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_dump', args, 20_000, 20_000));
+
+  tool('memory_read', 'Read raw bytes (hex) from a guest process virtual address.', {
+    lease_id: leaseIdSchema,
+    address: z.union([z.number(), z.string()]),
+    size: z.number().int().min(1).max(4096).default(64),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_read', args, 10_000, 10_000));
+
+  tool('memory_write', 'Write hex bytes to a guest process virtual address (optionally via DobbyCodePatch).', {
+    lease_id: leaseIdSchema,
+    address: z.union([z.number(), z.string()]),
+    hex: z.string().min(2).max(4096),
+    use_code_patch: z.boolean().default(false),
+  }, ({ lease_id, ...args }) => execSync(lease_id, 'memory_write', args, 10_000, 10_000));
+
   res.on('close', () => { void server.close().catch(() => {}); });
   await server.connect(transport);
   await transport.handleRequest(req, res, body);

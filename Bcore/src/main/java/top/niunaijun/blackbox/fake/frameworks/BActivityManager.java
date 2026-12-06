@@ -461,4 +461,86 @@ public class BActivityManager extends BlackManager<IBActivityManagerService> {
         }
         return null;
     }
+
+    public String getBridgeScriptsForPackage(String packageName) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) {
+                return service.getBridgeScriptsForPackage(packageName);
+            }
+        } catch (RemoteException e) {
+            e.printStackTrace();
+        }
+        return "[]";
+    }
+
+    public byte[] readBridgeScriptDex(String scriptId) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) {
+                return service.readBridgeScriptDex(scriptId);
+            }
+        } catch (RemoteException e) {
+            e.printStackTrace();
+        }
+        return null;
+    }
+
+    public void writeBridgeScriptStatus(String packageName, int userId, String statusJson) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) {
+                service.writeBridgeScriptStatus(packageName, userId, statusJson);
+            }
+        } catch (RemoteException e) {
+            e.printStackTrace();
+        }
+    }
+
+    public String getBridgeHooksForPackage(String packageName) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) {
+                return service.getBridgeHooksForPackage(packageName);
+            }
+        } catch (RemoteException e) {
+            e.printStackTrace();
+        }
+        return "{\"rules\":[],\"dex_modules\":[]}";
+    }
+
+    public byte[] readBridgeHookDex(String hookId) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) {
+                return service.readBridgeHookDex(hookId);
+            }
+        } catch (RemoteException e) {
+            e.printStackTrace();
+        }
+        return null;
+    }
+
+    public void writeBridgeHookStatus(String statusJson) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) {
+                service.writeBridgeHookStatus(statusJson);
+            }
+        } catch (RemoteException e) {
+            e.printStackTrace();
+        }
+    }
+
+    public String getDisabledBuiltinHooks(String packageName) {
+        try {
+            IBActivityManagerService service = getService();
+            if (service != null) {
+                return service.getDisabledBuiltinHooks(packageName);
+            }
+        } catch (RemoteException e) {
+            e.printStackTrace();
+        }
+        return "[]";
+    }
 }

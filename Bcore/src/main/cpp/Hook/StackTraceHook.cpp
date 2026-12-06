@@ -1,6 +1,7 @@
 #include "StackTraceHook.h"
 #include "JniHook/JniHook.h"
 #include "Log.h"
+#include "Utils/SafeThreadState.h"
 #include "Utils/SfiAudit.h"
 
 #include <cstring>
@@ -13,8 +14,6 @@ jmethodID gGetClassNameId = nullptr;
 jclass gThreadCls = nullptr;
 jmethodID gCurrentThreadId = nullptr;
 jclass gVmStackCls = nullptr;
-
-thread_local bool t_in_stack_filter = false;
 
 bool startsWith(const char *str, const char *prefix) {
     if (!str || !prefix) {
@@ -152,14 +151,22 @@ bool checkCallerFrames(JNIEnv *env,
 }
 
 jobjectArray filterStackTraceArray(JNIEnv *env, jobjectArray arr) {
-    if (arr == nullptr || t_in_stack_filter || gStackTraceElementCls == nullptr || gGetClassNameId == nullptr) {
+    if (arr == nullptr || gStackTraceElementCls == nullptr || gGetClassNameId == nullptr) {
         return arr;
     }
-    t_in_stack_filter = true;
+    SafeThreadState::ScopedSlot slotGuard;
+    SafeThreadSlot *slot = slotGuard.get();
+    if (slot != nullptr && slot->flags.inStackFilter != 0) {
+        return arr;
+    }
+    struct FilterGuard {
+        SafeThreadSlot *s;
+        explicit FilterGuard(SafeThreadSlot *sl) : s(sl) { if (s) s->flags.inStackFilter = 1; }
+        ~FilterGuard() { if (s) s->flags.inStackFilter = 0; }
+    } filterGuard(slot);
 
     jsize len = env->GetArrayLength(arr);
     if (len <= 0) {
-        t_in_stack_filter = false;
         return arr;
     }
 
@@ -170,7 +177,6 @@ jobjectArray filterStackTraceArray(JNIEnv *env, jobjectArray arr) {
         jobject elem = env->GetObjectArrayElement(arr, i);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
-            t_in_stack_filter = false;
             return arr;
         }
         bool keep = true;
@@ -194,7 +200,6 @@ jobjectArray filterStackTraceArray(JNIEnv *env, jobjectArray arr) {
     }
 
     if (kept.size() == static_cast<size_t>(len) || kept.empty()) {
-        t_in_stack_filter = false;
         return arr;
     }
 
@@ -215,7 +220,6 @@ jobjectArray filterStackTraceArray(JNIEnv *env, jobjectArray arr) {
     jobjectArray filtered = env->NewObjectArray(static_cast<jsize>(kept.size()), gStackTraceElementCls, nullptr);
     if (env->ExceptionCheck() || filtered == nullptr) {
         env->ExceptionClear();
-        t_in_stack_filter = false;
         return arr;
     }
 
@@ -224,7 +228,6 @@ jobjectArray filterStackTraceArray(JNIEnv *env, jobjectArray arr) {
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
             env->DeleteLocalRef(filtered);
-            t_in_stack_filter = false;
             return arr;
         }
         env->SetObjectArrayElement(filtered, outIdx, elem);
@@ -233,7 +236,6 @@ jobjectArray filterStackTraceArray(JNIEnv *env, jobjectArray arr) {
         }
     }
 
-    t_in_stack_filter = false;
     return filtered;
 }
 
@@ -315,4 +317,85 @@ bool StackTraceHook::isCallerBlackBox(JNIEnv *env) {
 bool StackTraceHook::isCallerBlackBoxOrFrameworkComponent(JNIEnv *env) {
     return checkCallerFrames(
             env, gVmStackCls, gThreadCls, gCurrentThreadId, gGetClassNameId, orig_getThreadStackTrace, true);
+}
+
+bool StackTraceHook::isCallerGuestForStealth(JNIEnv *env) {
+    if (!env || !orig_getThreadStackTrace || !gVmStackCls || !gThreadCls || !gCurrentThreadId || !gGetClassNameId) {
+        return false;
+    }
+    jobject curThread = env->CallStaticObjectMethod(gThreadCls, gCurrentThreadId);
+    if (env->ExceptionCheck() || curThread == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
+    jobjectArray arr = orig_getThreadStackTrace(env, gVmStackCls, curThread);
+    env->DeleteLocalRef(curThread);
+    if (env->ExceptionCheck() || arr == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
+
+    jsize len = env->GetArrayLength(arr);
+    if (len <= 0) {
+        env->DeleteLocalRef(arr);
+        return true;
+    }
+
+    jsize limit = len < 24 ? len : 24;
+    bool result = true;
+    for (jsize i = 0; i < limit; ++i) {
+        jobject elem = env->GetObjectArrayElement(arr, i);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            break;
+        }
+        if (elem == nullptr) {
+            continue;
+        }
+        auto clsStr = reinterpret_cast<jstring>(env->CallObjectMethod(elem, gGetClassNameId));
+        env->DeleteLocalRef(elem);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            break;
+        }
+        if (clsStr == nullptr) {
+            continue;
+        }
+        const char *utf = env->GetStringUTFChars(clsStr, nullptr);
+        if (utf == nullptr) {
+            env->DeleteLocalRef(clsStr);
+            continue;
+        }
+        bool skipSelf = strcmp(utf, "java.lang.Class") == 0
+                || strcmp(utf, "java.lang.Object") == 0
+                || strcmp(utf, "java.lang.String") == 0
+                || strcmp(utf, "java.lang.StringBuilder") == 0
+                || strcmp(utf, "java.util.Objects") == 0
+                || strcmp(utf, "java.util.Arrays") == 0
+                || strcmp(utf, "java.lang.reflect.Proxy") == 0
+                || strcmp(utf, "java.lang.Thread") == 0
+                || strcmp(utf, "dalvik.system.VMStack") == 0;
+        bool internal = isBlackBoxFrame(utf)
+                || startsWith(utf, "android.")
+                || startsWith(utf, "com.android.")
+                || startsWith(utf, "java.")
+                || startsWith(utf, "javax.")
+                || startsWith(utf, "sun.")
+                || startsWith(utf, "com.sun.")
+                || startsWith(utf, "jdk.")
+                || startsWith(utf, "libcore.")
+                || startsWith(utf, "dalvik.")
+                || startsWith(utf, "$Proxy");
+        env->ReleaseStringUTFChars(clsStr, utf);
+        env->DeleteLocalRef(clsStr);
+
+        if (skipSelf) {
+            continue;
+        }
+        result = !internal;
+        break;
+    }
+
+    env->DeleteLocalRef(arr);
+    return result;
 }

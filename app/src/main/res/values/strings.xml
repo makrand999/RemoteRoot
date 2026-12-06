@@ -112,4 +112,43 @@
     <string name="scripts_search_hint">Search scripts…</string>
     <string name="scripts_chip_all">All Apps</string>
     <string name="scripts_chip_global">Global (*)</string>
+
+    <string name="app_launch_record">Launch &amp; Record…</string>
+    <string name="app_runs">Recorded Runs</string>
+    <string name="run_manager">Recorded Runs</string>
+    <string name="runs_scope_all">All recorded runs</string>
+    <string name="runs_scope_app">Runs for %1$s</string>
+    <string name="runs_empty_title">No recorded runs yet</string>
+    <string name="runs_empty_subtitle">Long-press any app and choose "Launch &amp; Record…" (or trigger runs_start from an agent) to record telemetry bundles.</string>
+    <string name="runs_clean_old">Clean Old</string>
+    <string name="runs_stop_recording">Stop &amp; Save</string>
+    <string name="runs_export_share">Export / Share ZIP</string>
+    <string name="runs_delete">Delete</string>
+    <string name="runs_chip_all">All Apps</string>
+
+    <string name="app_hooks">Hook Inspector</string>
+    <string name="hook_inspector">Hook Inspector</string>
+    <string name="hooks_scope_all">All Active Hooks (Global)</string>
+    <string name="hooks_scope_app">Hooks for %1$s</string>
+    <string name="hooks_search_hint">Search hooks, layers, plugins…</string>
+    <string name="hooks_empty_title">No matching hooks</string>
+    <string name="hooks_empty_subtitle">Try clearing the filter or launch the app to view live hit counts and native layers.</string>
+    <string name="plugin_actions">Panel Actions</string>
+
+    <string name="app_traffic">Network Inspector</string>
+    <string name="network_inspector">Network Traffic Inspector</string>
+    <string name="traffic_scope_live">Live guest traffic</string>
+    <string name="traffic_search_hint">Search host, peer, URL, HTTP method, payload…</string>
+    <string name="traffic_empty_title">No traffic captured yet</string>
+    <string name="traffic_empty_subtitle">Toggle SSL Tap / HTTP+DNS above while the app is running, launch with Network / TLS Traffic probe, or open a Recorded Run.</string>
+    <string name="plugins_presets">+ Preset</string>
+
+    <string name="surgical_visualizer">Surgical Visualizer</string>
+    <string name="visualizer_loading">Loading run streams…</string>
+    <string name="visualizer_search_hint">Search timeline, syscalls, libraries, hooks, logcat…</string>
+    <string name="visualizer_empty_title">No matching entries</string>
+    <string name="visualizer_empty_subtitle">Try switching tabs, clearing search filters, or disabling Anomalies/Last 5s filters.</string>
+
+    <string name="launch_app">Launch</string>
+    <string name="user_id_label">User %1$d</string>
 </resources>

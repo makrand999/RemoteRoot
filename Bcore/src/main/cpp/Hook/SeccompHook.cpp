@@ -5,6 +5,7 @@
 #include "PltHook.h"
 #include "Utils/AntiDetection.h"
 #include "Utils/RawSyscall.h"
+#include "Utils/SafeThreadState.h"
 #include "Utils/SfiAudit.h"
 
 #include <atomic>
@@ -43,12 +44,15 @@ namespace {
 
 int (*orig_sigaction)(int signum, const struct sigaction *act, struct sigaction *oldact) = nullptr;
 int (*orig_sigaction64)(int signum, const struct sigaction64 *act, struct sigaction64 *oldact) = nullptr;
+int (*orig_sigprocmask)(int how, const sigset_t *set, sigset_t *oldset) = nullptr;
+int (*orig_pthread_sigmask)(int how, const sigset_t *set, sigset_t *oldset) = nullptr;
 bool g_seccomp_active = false;
 struct sigaction g_prev_sigsys{};
 std::atomic<bool> g_has_prev_sigsys{false};
 
-thread_local uint32_t t_trusted_gate_depth = 0;
-thread_local bool t_in_sigsys = false;
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41U
+#endif
 
 struct ExecRange {
     uintptr_t start;
@@ -59,12 +63,7 @@ ExecRange g_libc_ranges[8]{};
 std::atomic<size_t> g_libc_range_count{0};
 
 uintptr_t stripPacPtr(uintptr_t ptr) {
-#if defined(__aarch64__)
-    if ((ptr & (1ULL << 55)) == 0) {
-        return ptr & 0x0000FFFFFFFFFFFFULL;
-    }
-#endif
-    return ptr;
+    return SfiAudit::stripPac(ptr);
 }
 
 bool isPcInLibc(uintptr_t pc) {
@@ -113,6 +112,31 @@ int new_sigaction64(int signum, const struct sigaction64 *act, struct sigaction6
     }
     SeccompHook::ScopedTrustedGate gate;
     return orig_sigaction64 ? orig_sigaction64(signum, act, oldact) : -1;
+}
+
+int filterSigmaskCall(
+        int how,
+        const sigset_t *set,
+        sigset_t *oldset,
+        int (*origFn)(int, const sigset_t *, sigset_t *)) {
+    if (!origFn) {
+        return -1;
+    }
+    if (g_seccomp_active && set != nullptr && (how == SIG_BLOCK || how == SIG_SETMASK)
+            && sigismember(set, SIGSYS) == 1) {
+        sigset_t clean = *set;
+        sigdelset(&clean, SIGSYS);
+        return origFn(how, &clean, oldset);
+    }
+    return origFn(how, set, oldset);
+}
+
+int new_sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
+    return filterSigmaskCall(how, set, oldset, orig_sigprocmask);
+}
+
+int new_pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
+    return filterSigmaskCall(how, set, oldset, orig_pthread_sigmask);
 }
 
 bool isNativeArmDevice() {
@@ -200,7 +224,9 @@ void collectTrustedExecRanges(std::vector<ExecRange> &coreRanges, std::vector<Ex
         bool isCore = endsWithPathComponent(slash, pathLen, "libblackbox.so")
                 || endsWithPathComponent(slash, pathLen, "linker64")
                 || endsWithPathComponent(slash, pathLen, "linker");
-        bool isLibc = !isCore && endsWithPathComponent(slash, pathLen, "libc.so");
+        bool isLibc = !isCore
+                && (endsWithPathComponent(slash, pathLen, "libc.so")
+                    || endsWithPathComponent(slash, pathLen, "libsigchain.so"));
         if (!isCore && !isLibc) {
             return;
         }
@@ -423,7 +449,7 @@ SeccompAtStatus prepareAtPath(
         checkPathOut = nullptr;
         return SeccompAtStatus::kTooLong;
     }
-    const char *full = (localPath[0] != '/' && localPath[0] != '\0' && dirfd != AT_FDCWD && dirfd >= 0)
+    const char *full = (localPath[0] != '/' && localPath[0] != '\0' && (dirfd == AT_FDCWD || dirfd >= 0))
             ? IO::resolveAtPathSafe(dirfd, localPath, resolvedBuf, sizeof(resolvedBuf))
             : localPath;
     checkPathOut = full;
@@ -550,10 +576,14 @@ bool readFdLinkSafe(int fd, char *out, size_t cap) {
     return true;
 }
 
+__attribute__((noinline))
 long handleSimplePathAt(
         long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-        bool checkBlock, char (&localPath)[PATH_MAX], char (&resolvedBuf)[PATH_MAX], char (&scratch)[PATH_MAX],
+        bool checkBlock,
         const CallerContext &ctx, SfiLayer layer) {
+    char localPath[PATH_MAX];
+    char resolvedBuf[PATH_MAX];
+    char scratch[PATH_MAX];
     long effPtr = a1;
     const char *checkPath = nullptr;
     int blockedErr = 0;
@@ -572,16 +602,266 @@ long handleSimplePathAt(
 }
 
 __attribute__((noinline))
-long handleTrappedSyscall(
+long handleStatAtSyscall(
         long nr, long a0, long a1, long a2, long a3, long a4, long a5,
         const CallerContext &ctx, SfiLayer layer) {
-    uintptr_t callerPc = ctx.callerPc;
     char localPath[PATH_MAX];
     char resolvedBuf[PATH_MAX];
     char scratch[PATH_MAX];
     long effPtr = a1;
     const char *checkPath = nullptr;
     int blockedErr = 0;
+    SeccompAtStatus st = prepareAtPath(
+            static_cast<int>(a0), static_cast<uintptr_t>(a1),
+            localPath, resolvedBuf, scratch, true,
+            effPtr, checkPath, blockedErr);
+    if (st == SeccompAtStatus::kFault) return -EFAULT;
+    auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
+    if (st == SeccompAtStatus::kBlocked) return -blockedErr;
+    long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
+    if (ret == 0 && a2 != 0) {
+        struct stat64 sb{};
+        if (!readUserBytes(static_cast<uintptr_t>(a2), &sb, sizeof(sb))) {
+            return -EFAULT;
+        }
+        if (spoofStatUidBuf(&sb)) {
+            if (!writeUserBytes(static_cast<uintptr_t>(a2), &sb, sizeof(sb))) {
+                return -EFAULT;
+            }
+        }
+    }
+    return ret;
+}
+
+#ifdef __NR_statx
+__attribute__((noinline))
+long handleStatxSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        const CallerContext &ctx, SfiLayer layer) {
+    char localPath[PATH_MAX];
+    char resolvedBuf[PATH_MAX];
+    char scratch[PATH_MAX];
+    long effPtr = a1;
+    const char *checkPath = nullptr;
+    int blockedErr = 0;
+    SeccompAtStatus st = prepareAtPath(
+            static_cast<int>(a0), static_cast<uintptr_t>(a1),
+            localPath, resolvedBuf, scratch, true,
+            effPtr, checkPath, blockedErr);
+    if (st == SeccompAtStatus::kFault) return -EFAULT;
+    auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
+    if (st == SeccompAtStatus::kBlocked) return -blockedErr;
+    long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
+    if (ret == 0 && a4 != 0) {
+        struct statx sx{};
+        if (!readUserBytes(static_cast<uintptr_t>(a4), &sx, sizeof(sx))) {
+            return -EFAULT;
+        }
+        if (spoofStatxUidBuf(&sx)) {
+            if (!writeUserBytes(static_cast<uintptr_t>(a4), &sx, sizeof(sx))) {
+                return -EFAULT;
+            }
+        }
+    }
+    return ret;
+}
+#endif
+
+__attribute__((noinline))
+long handleReadlinkAtSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        const CallerContext &ctx, SfiLayer layer) {
+    char localPath[PATH_MAX];
+    char resolvedBuf[PATH_MAX];
+    char scratch[PATH_MAX];
+    long effPtr = a1;
+    const char *checkPath = nullptr;
+    int blockedErr = 0;
+    SeccompAtStatus st = prepareAtPath(
+            static_cast<int>(a0), static_cast<uintptr_t>(a1),
+            localPath, resolvedBuf, scratch, true,
+            effPtr, checkPath, blockedErr);
+    if (st == SeccompAtStatus::kFault) return -EFAULT;
+    auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
+    if (st == SeccompAtStatus::kBlocked) return -blockedErr;
+    long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
+    if (ret > 0 && a2 != 0 && a3 > 0) {
+        size_t copyLen = static_cast<size_t>(ret);
+        size_t bufsiz = static_cast<size_t>(a3);
+        if (copyLen < PATH_MAX) {
+            char temp[PATH_MAX];
+            if (!readUserBytes(static_cast<uintptr_t>(a2), temp, copyLen)) {
+                return -EFAULT;
+            }
+            temp[copyLen] = '\0';
+            char rev[PATH_MAX];
+            if (IO::reverseMapPathSafe(temp, rev, sizeof(rev))) {
+                size_t revLen = strlen(rev);
+                size_t outLen = revLen < bufsiz ? revLen : bufsiz;
+                if (!writeUserBytes(static_cast<uintptr_t>(a2), rev, outLen)) {
+                    return -EFAULT;
+                }
+                return static_cast<long>(outLen);
+            }
+            bool isDir = false;
+            if (st == SeccompAtStatus::kOk && checkPath != nullptr
+                    && (IO::isProcFdPath(checkPath) || IO::isProcMapFilesPath(checkPath, isDir))) {
+                if (IO::rewriteLinkerPathSafe(temp, rev, sizeof(rev))) {
+                    size_t revLen = strlen(rev);
+                    size_t outLen = revLen < bufsiz ? revLen : bufsiz;
+                    if (!writeUserBytes(static_cast<uintptr_t>(a2), rev, outLen)) {
+                        return -EFAULT;
+                    }
+                    return static_cast<long>(outLen);
+                }
+                if (IO::shouldHideLinkerPath(temp)) {
+                    return -ENOENT;
+                }
+            }
+        }
+    }
+    return ret;
+}
+
+__attribute__((noinline))
+long handleRenameAtSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    char localPath[PATH_MAX];
+    char resolvedBuf[PATH_MAX];
+    char scratch[PATH_MAX];
+    long effOld = a1;
+    const char *checkOld = nullptr;
+    int blockedErr = 0;
+    SeccompAtStatus st1 = prepareAtPath(
+            static_cast<int>(a0), static_cast<uintptr_t>(a1),
+            localPath, resolvedBuf, scratch, false,
+            effOld, checkOld, blockedErr);
+    if (st1 == SeccompAtStatus::kFault) return -EFAULT;
+
+    char localPath2[PATH_MAX];
+    char resolvedBuf2[PATH_MAX];
+    char scratch2[PATH_MAX];
+    long effNew = a3;
+    const char *checkNew = nullptr;
+    SeccompAtStatus st2 = prepareAtPath(
+            static_cast<int>(a2), static_cast<uintptr_t>(a3),
+            localPath2, resolvedBuf2, scratch2, false,
+            effNew, checkNew, blockedErr);
+    if (st2 == SeccompAtStatus::kFault) return -EFAULT;
+    return RawSyscall::syscall6(nr, a0, effOld, a2, effNew, a4, a5);
+}
+
+#if defined(__NR_getxattr) || defined(__NR_lgetxattr)
+__attribute__((noinline))
+long handleGetxattrSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        const CallerContext &ctx, SfiLayer layer) {
+    char localPath[PATH_MAX];
+    char resolvedBuf[PATH_MAX];
+    char scratch[PATH_MAX];
+    long effPathPtr = a0;
+    const char *checkPath = nullptr;
+    int blockedErr = 0;
+    SeccompAtStatus st = prepareAtPath(
+            AT_FDCWD, static_cast<uintptr_t>(a0),
+            localPath, resolvedBuf, scratch, true,
+            effPathPtr, checkPath, blockedErr);
+    if (st == SeccompAtStatus::kFault) return -EFAULT;
+    if (st == SeccompAtStatus::kBlocked) {
+        auditPathSyscall(layer, nr, ctx, checkPath, st, effPathPtr, localPath);
+        return -blockedErr;
+    }
+    if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(ctx.callerPc)) {
+        char attrName[128];
+        if (copyUserPath(static_cast<uintptr_t>(a1), attrName, sizeof(attrName)) == CopyPathStatus::kOk
+                && strncmp(attrName, "security.", 9) == 0) {
+            auditBypassIfUntrusted(layer, nr, ctx.callerPc, attrName);
+            SfiAudit::recordEvent(
+                    layer, SfiCategory::kSelinuxAttr, SfiAction::kAllowed,
+                    SfiSeverity::kProbe, ctx.callerPc, nr, 0, 0,
+                    checkPath ? checkPath : attrName, "getxattr_security");
+        }
+    }
+    return RawSyscall::syscall6(nr, effPathPtr, a1, a2, a3, a4, a5);
+}
+#endif
+
+#if defined(__NR_statfs) || defined(__NR_statfs64)
+__attribute__((noinline))
+long handleStatfsSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        const CallerContext &ctx, SfiLayer layer) {
+    char localPath[PATH_MAX];
+    char resolvedBuf[PATH_MAX];
+    char scratch[PATH_MAX];
+    long effPathPtr = a0;
+    const char *checkPath = nullptr;
+    int blockedErr = 0;
+    SeccompAtStatus st = prepareAtPath(
+            AT_FDCWD, static_cast<uintptr_t>(a0),
+            localPath, resolvedBuf, scratch, true,
+            effPathPtr, checkPath, blockedErr);
+    if (st == SeccompAtStatus::kFault) return -EFAULT;
+    if (st == SeccompAtStatus::kBlocked) {
+        auditPathSyscall(layer, nr, ctx, checkPath, st, effPathPtr, localPath);
+        return -blockedErr;
+    }
+    if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(ctx.callerPc)) {
+        bool redirected = (effPathPtr != reinterpret_cast<long>(localPath));
+        auditBypassIfUntrusted(layer, nr, ctx.callerPc, checkPath);
+        SfiAudit::recordEvent(
+                layer, SfiCategory::kStatfsProbe,
+                redirected ? SfiAction::kSpoofed : SfiAction::kAllowed,
+                SfiSeverity::kProbe, ctx.callerPc, nr, 0, 0,
+                checkPath ? checkPath : localPath, "statfs_probe");
+    }
+    return RawSyscall::syscall6(nr, effPathPtr, a1, a2, a3, a4, a5);
+}
+#endif
+
+#ifdef __NR_getcwd
+__attribute__((noinline))
+long handleGetcwdSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        const CallerContext &ctx, SfiLayer layer) {
+    auditBypassIfUntrusted(layer, nr, ctx.callerPc, "getcwd");
+    long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+    if (ret > 0 && a0 != 0 && a1 > 0) {
+        size_t copyLen = static_cast<size_t>(ret);
+        size_t bufsiz = static_cast<size_t>(a1);
+        if (copyLen <= PATH_MAX) {
+            char temp[PATH_MAX];
+            if (!readUserBytes(static_cast<uintptr_t>(a0), temp, copyLen)) {
+                return -EFAULT;
+            }
+            temp[copyLen - 1] = '\0';
+            if (SfiAudit::isEnabled() && IO::containsHostLeakMarker(temp)
+                    && !SfiAudit::isCallerSystemOrHost(ctx.callerPc)) {
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kProcInfo, SfiAction::kSpoofed,
+                        SfiSeverity::kProbe, ctx.callerPc, nr, 0, 0, temp, "seccomp_getcwd_reverse");
+            }
+            char rev[PATH_MAX];
+            if (IO::reverseMapPathSafe(temp, rev, sizeof(rev))) {
+                size_t revLenWithNul = strlen(rev) + 1;
+                if (revLenWithNul <= bufsiz) {
+                    if (!writeUserBytes(static_cast<uintptr_t>(a0), rev, revLenWithNul)) {
+                        return -EFAULT;
+                    }
+                    return static_cast<long>(revLenWithNul);
+                }
+            }
+        }
+    }
+    return ret;
+}
+#endif
+
+__attribute__((noinline))
+long handleTrappedSyscall(
+        long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+        const CallerContext &ctx, SfiLayer layer) {
+    uintptr_t callerPc = ctx.callerPc;
 
     switch (nr) {
         case __NR_openat:
@@ -592,136 +872,33 @@ long handleTrappedSyscall(
 #ifdef __NR_faccessat2
         case __NR_faccessat2:
 #endif
-            return handleSimplePathAt(
-                    nr, a0, a1, a2, a3, a4, a5, true, localPath, resolvedBuf, scratch, ctx, layer);
+            return handleSimplePathAt(nr, a0, a1, a2, a3, a4, a5, true, ctx, layer);
 
 #if defined(__NR_newfstatat)
         case __NR_newfstatat:
 #elif defined(__NR_fstatat64)
         case __NR_fstatat64:
 #endif
-        {
-            SeccompAtStatus st = prepareAtPath(
-                    static_cast<int>(a0), static_cast<uintptr_t>(a1),
-                    localPath, resolvedBuf, scratch, true,
-                    effPtr, checkPath, blockedErr);
-            if (st == SeccompAtStatus::kFault) return -EFAULT;
-            auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
-            if (st == SeccompAtStatus::kBlocked) return -blockedErr;
-            long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
-            if (ret == 0 && a2 != 0) {
-                struct stat64 sb{};
-                if (!readUserBytes(static_cast<uintptr_t>(a2), &sb, sizeof(sb))) {
-                    return -EFAULT;
-                }
-                if (spoofStatUidBuf(&sb)) {
-                    if (!writeUserBytes(static_cast<uintptr_t>(a2), &sb, sizeof(sb))) {
-                        return -EFAULT;
-                    }
-                }
-            }
-            return ret;
-        }
+            return handleStatAtSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
 #ifdef __NR_statx
-        case __NR_statx: {
-            SeccompAtStatus st = prepareAtPath(
-                    static_cast<int>(a0), static_cast<uintptr_t>(a1),
-                    localPath, resolvedBuf, scratch, true,
-                    effPtr, checkPath, blockedErr);
-            if (st == SeccompAtStatus::kFault) return -EFAULT;
-            auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
-            if (st == SeccompAtStatus::kBlocked) return -blockedErr;
-            long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
-            if (ret == 0 && a4 != 0) {
-                struct statx sx{};
-                if (!readUserBytes(static_cast<uintptr_t>(a4), &sx, sizeof(sx))) {
-                    return -EFAULT;
-                }
-                if (spoofStatxUidBuf(&sx)) {
-                    if (!writeUserBytes(static_cast<uintptr_t>(a4), &sx, sizeof(sx))) {
-                        return -EFAULT;
-                    }
-                }
-            }
-            return ret;
-        }
+        case __NR_statx:
+            return handleStatxSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
 #endif
-        case __NR_readlinkat: {
-            SeccompAtStatus st = prepareAtPath(
-                    static_cast<int>(a0), static_cast<uintptr_t>(a1),
-                    localPath, resolvedBuf, scratch, true,
-                    effPtr, checkPath, blockedErr);
-            if (st == SeccompAtStatus::kFault) return -EFAULT;
-            auditPathSyscall(layer, nr, ctx, checkPath, st, effPtr, localPath);
-            if (st == SeccompAtStatus::kBlocked) return -blockedErr;
-            long ret = RawSyscall::syscall6(nr, a0, effPtr, a2, a3, a4, a5);
-            if (ret > 0 && a2 != 0 && a3 > 0) {
-                size_t copyLen = static_cast<size_t>(ret);
-                size_t bufsiz = static_cast<size_t>(a3);
-                if (copyLen < PATH_MAX) {
-                    char temp[PATH_MAX];
-                    if (!readUserBytes(static_cast<uintptr_t>(a2), temp, copyLen)) {
-                        return -EFAULT;
-                    }
-                    temp[copyLen] = '\0';
-                    char rev[PATH_MAX];
-                    if (IO::reverseMapPathSafe(temp, rev, sizeof(rev))) {
-                        size_t revLen = strlen(rev);
-                        size_t outLen = revLen < bufsiz ? revLen : bufsiz;
-                        if (!writeUserBytes(static_cast<uintptr_t>(a2), rev, outLen)) {
-                            return -EFAULT;
-                        }
-                        return static_cast<long>(outLen);
-                    }
-                    bool isDir = false;
-                    if (st == SeccompAtStatus::kOk && checkPath != nullptr
-                            && (IO::isProcFdPath(checkPath) || IO::isProcMapFilesPath(checkPath, isDir))) {
-                        if (IO::rewriteLinkerPathSafe(temp, rev, sizeof(rev))) {
-                            size_t revLen = strlen(rev);
-                            size_t outLen = revLen < bufsiz ? revLen : bufsiz;
-                            if (!writeUserBytes(static_cast<uintptr_t>(a2), rev, outLen)) {
-                                return -EFAULT;
-                            }
-                            return static_cast<long>(outLen);
-                        }
-                        if (IO::shouldHideLinkerPath(temp)) {
-                            return -ENOENT;
-                        }
-                    }
-                }
-            }
-            return ret;
-        }
+        case __NR_readlinkat:
+            return handleReadlinkAtSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
+#ifdef __NR_getcwd
+        case __NR_getcwd:
+            return handleGetcwdSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
+#endif
         case __NR_mkdirat:
         case __NR_unlinkat:
-            return handleSimplePathAt(
-                    nr, a0, a1, a2, a3, a4, a5, false, localPath, resolvedBuf, scratch, ctx, layer);
+            return handleSimplePathAt(nr, a0, a1, a2, a3, a4, a5, false, ctx, layer);
 
         case __NR_renameat:
 #ifdef __NR_renameat2
         case __NR_renameat2:
 #endif
-        {
-            long effOld = a1;
-            const char *checkOld = nullptr;
-            SeccompAtStatus st1 = prepareAtPath(
-                    static_cast<int>(a0), static_cast<uintptr_t>(a1),
-                    localPath, resolvedBuf, scratch, false,
-                    effOld, checkOld, blockedErr);
-            if (st1 == SeccompAtStatus::kFault) return -EFAULT;
-
-            char localPath2[PATH_MAX];
-            char resolvedBuf2[PATH_MAX];
-            char scratch2[PATH_MAX];
-            long effNew = a3;
-            const char *checkNew = nullptr;
-            SeccompAtStatus st2 = prepareAtPath(
-                    static_cast<int>(a2), static_cast<uintptr_t>(a3),
-                    localPath2, resolvedBuf2, scratch2, false,
-                    effNew, checkNew, blockedErr);
-            if (st2 == SeccompAtStatus::kFault) return -EFAULT;
-            return RawSyscall::syscall6(nr, a0, effOld, a2, effNew, a4, a5);
-        }
+            return handleRenameAtSyscall(nr, a0, a1, a2, a3, a4, a5);
 #if defined(__NR_getuid)
         case __NR_getuid:
 #endif
@@ -733,6 +910,18 @@ long handleTrappedSyscall(
 #endif
 #if defined(__NR_geteuid32)
         case __NR_geteuid32:
+#endif
+#if defined(__NR_getgid)
+        case __NR_getgid:
+#endif
+#if defined(__NR_getegid)
+        case __NR_getegid:
+#endif
+#if defined(__NR_getgid32)
+        case __NR_getgid32:
+#endif
+#if defined(__NR_getegid32)
+        case __NR_getegid32:
 #endif
         {
             int virtUid = IO::getVirtualUid();
@@ -747,6 +936,12 @@ long handleTrappedSyscall(
 #if defined(__NR_getresuid32)
         case __NR_getresuid32:
 #endif
+#if defined(__NR_getresgid)
+        case __NR_getresgid:
+#endif
+#if defined(__NR_getresgid32)
+        case __NR_getresgid32:
+#endif
         {
             long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
             int virtUid = IO::getVirtualUid();
@@ -755,6 +950,23 @@ long handleTrappedSyscall(
                 if (a0 != 0 && !writeUserBytes(static_cast<uintptr_t>(a0), &v, sizeof(v))) return -EFAULT;
                 if (a1 != 0 && !writeUserBytes(static_cast<uintptr_t>(a1), &v, sizeof(v))) return -EFAULT;
                 if (a2 != 0 && !writeUserBytes(static_cast<uintptr_t>(a2), &v, sizeof(v))) return -EFAULT;
+            }
+            return ret;
+        }
+#if defined(__NR_fstat)
+        case __NR_fstat:
+#endif
+#if defined(__NR_fstat64)
+        case __NR_fstat64:
+#endif
+        {
+            long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+            if (ret == 0 && a1 != 0) {
+                struct stat64 *sb = reinterpret_cast<struct stat64 *>(static_cast<uintptr_t>(a1));
+                spoofStatUidBuf(sb);
+                if (IO::isProcSpoofFd(static_cast<int>(a0))) {
+                    sb->st_size = 0;
+                }
             }
             return ret;
         }
@@ -837,24 +1049,62 @@ long handleTrappedSyscall(
             return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
         }
         case __NR_getdents64: {
-            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
-                char fdTarget[256];
-                if (readFdLinkSafe(static_cast<int>(a0), fdTarget, sizeof(fdTarget))) {
-                    if (strcmp(fdTarget, "/proc") == 0
-                            || (strncmp(fdTarget, "/proc/", 6) == 0
-                                && (strstr(fdTarget, "/fd") != nullptr || strstr(fdTarget, "/map_files") != nullptr))) {
-                        SfiAudit::recordEvent(
-                                layer, SfiCategory::kProcEnum, SfiAction::kAllowed,
-                                SfiSeverity::kProbe, callerPc, nr, 0, 0, fdTarget, "getdents64_proc");
-                    }
+            char fdTarget[256] = {};
+            bool isProcRoot = false;
+            bool isProcFd = false;
+            if (readFdLinkSafe(static_cast<int>(a0), fdTarget, sizeof(fdTarget))) {
+                isProcRoot = (strcmp(fdTarget, "/proc") == 0);
+                isProcFd = (strncmp(fdTarget, "/proc/", 6) == 0 && strstr(fdTarget, "/fd") != nullptr);
+                if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)
+                        && (isProcRoot || isProcFd || (strncmp(fdTarget, "/proc/", 6) == 0 && strstr(fdTarget, "/map_files") != nullptr))) {
+                    SfiAudit::recordEvent(
+                            layer, SfiCategory::kProcEnum, (isProcRoot || isProcFd) ? SfiAction::kSpoofed : SfiAction::kAllowed,
+                            SfiSeverity::kProbe, callerPc, nr, 0, 0, fdTarget, "getdents64_proc");
                 }
             }
-            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+            long nread = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+            if (nread > 0 && a1 != 0 && (isProcRoot || isProcFd)) {
+                uint8_t *buf = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(a1));
+                long readPos = 0;
+                long writePos = 0;
+                while (readPos < nread) {
+                    if (readPos + 19 > nread) break;
+                    uint16_t recLen = 0;
+                    memcpy(&recLen, buf + readPos + 16, sizeof(recLen));
+                    if (recLen == 0 || readPos + recLen > nread) break;
+                    const char *dName = reinterpret_cast<const char *>(buf + readPos + 19);
+                    bool hide = false;
+                    if (isProcRoot) {
+                        hide = IO::shouldHideProcPid(dName);
+                    } else if (isProcFd && dName[0] >= '0' && dName[0] <= '9') {
+                        int childFd = 0;
+                        for (const char *p = dName; *p >= '0' && *p <= '9'; ++p) {
+                            childFd = childFd * 10 + (*p - '0');
+                        }
+                        char linkTarget[256] = {};
+                        if (readFdLinkSafe(childFd, linkTarget, sizeof(linkTarget))) {
+                            if (IO::containsHostLeakMarker(linkTarget) || IO::isProcSpoofFd(childFd)) {
+                                hide = true;
+                            }
+                        }
+                    }
+                    if (!hide) {
+                        if (writePos != readPos) {
+                            memmove(buf + writePos, buf + readPos, recLen);
+                        }
+                        writePos += recLen;
+                    }
+                    readPos += recLen;
+                }
+                return writePos;
+            }
+            return nread;
         }
         case __NR_prctl: {
             int opt = static_cast<int>(a0);
-            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
-                if (opt == PR_GET_SECCOMP || opt == PR_GET_NO_NEW_PRIVS) {
+            bool isGuest = !SfiAudit::isCallerSystemOrHost(callerPc);
+            if (isGuest && (opt == PR_GET_SECCOMP || opt == PR_GET_NO_NEW_PRIVS)) {
+                if (SfiAudit::isEnabled()) {
                     auditBypassIfUntrusted(
                             layer, nr, callerPc, opt == PR_GET_SECCOMP ? "PR_GET_SECCOMP" : "PR_GET_NO_NEW_PRIVS");
                     SfiAudit::recordEvent(
@@ -862,28 +1112,48 @@ long handleTrappedSyscall(
                             SfiSeverity::kProbe, callerPc, nr, static_cast<uintptr_t>(opt), 0,
                             opt == PR_GET_SECCOMP ? "PR_GET_SECCOMP" : "PR_GET_NO_NEW_PRIVS",
                             "prctl_spoofed");
-                    return 0;
                 }
-                if (opt == PR_GET_NAME || opt == PR_GET_DUMPABLE) {
-                    auditBypassIfUntrusted(
-                            layer, nr, callerPc, opt == PR_GET_NAME ? "PR_GET_NAME" : "PR_GET_DUMPABLE");
+                return 0;
+            }
+            if (isGuest && opt == PR_GET_NAME && a1 != 0) {
+                long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+                bool spoofed = false;
+                if (ret == 0) {
+                    char kname[16] = {};
+                    memcpy(kname, reinterpret_cast<const void *>(static_cast<uintptr_t>(a1)), 16);
+                    if (IO::spoofThreadNameIfHost(kname)) {
+                        writeUserBytes(static_cast<uintptr_t>(a1), kname, 16);
+                        spoofed = true;
+                    }
+                }
+                if (SfiAudit::isEnabled()) {
+                    auditBypassIfUntrusted(layer, nr, callerPc, "PR_GET_NAME");
                     SfiAudit::recordEvent(
-                            layer, SfiCategory::kVmPrctlProbe, SfiAction::kAllowed,
+                            layer, SfiCategory::kVmPrctlProbe,
+                            spoofed ? SfiAction::kSpoofed : SfiAction::kAllowed,
                             SfiSeverity::kProbe, callerPc, nr, static_cast<uintptr_t>(opt), 0,
-                            opt == PR_GET_NAME ? "PR_GET_NAME" : "PR_GET_DUMPABLE",
-                            "prctl_probe");
+                            "PR_GET_NAME", spoofed ? "prctl_name_spoofed" : "prctl_probe");
                 }
+                return ret;
+            }
+            if (SfiAudit::isEnabled() && isGuest && opt == PR_GET_DUMPABLE) {
+                auditBypassIfUntrusted(layer, nr, callerPc, "PR_GET_DUMPABLE");
+                SfiAudit::recordEvent(
+                        layer, SfiCategory::kVmPrctlProbe, SfiAction::kAllowed,
+                        SfiSeverity::kProbe, callerPc, nr, static_cast<uintptr_t>(opt), 0,
+                        "PR_GET_DUMPABLE", "prctl_probe");
             }
             return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
         }
         case __NR_write: {
-            if (SfiAudit::isEnabled() && a2 > 0
-                    && IO::overlapsHiddenRange(static_cast<uintptr_t>(a1), static_cast<size_t>(a2))) {
-                SfiAudit::recordEvent(
-                        layer, SfiCategory::kRawMemoryScan, SfiAction::kBlocked,
-                        SfiSeverity::kRawMemFault, callerPc, nr,
-                        static_cast<uintptr_t>(a1), static_cast<size_t>(a2),
-                        "write_probe", "raw_write_probe");
+            if (a2 > 0 && IO::overlapsHiddenRange(static_cast<uintptr_t>(a1), static_cast<size_t>(a2))) {
+                if (SfiAudit::isEnabled()) {
+                    SfiAudit::recordEvent(
+                            layer, SfiCategory::kRawMemoryScan, SfiAction::kBlocked,
+                            SfiSeverity::kRawMemFault, callerPc, nr,
+                            static_cast<uintptr_t>(a1), static_cast<size_t>(a2),
+                            "write_probe", "raw_write_probe");
+                }
                 return -EFAULT;
             }
             return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
@@ -923,30 +1193,7 @@ long handleTrappedSyscall(
         case __NR_lgetxattr:
 #endif
 #if defined(__NR_getxattr) || defined(__NR_lgetxattr)
-        {
-            long effPathPtr = a0;
-            SeccompAtStatus st = prepareAtPath(
-                    AT_FDCWD, static_cast<uintptr_t>(a0),
-                    localPath, resolvedBuf, scratch, true,
-                    effPathPtr, checkPath, blockedErr);
-            if (st == SeccompAtStatus::kFault) return -EFAULT;
-            if (st == SeccompAtStatus::kBlocked) {
-                auditPathSyscall(layer, nr, ctx, checkPath, st, effPathPtr, localPath);
-                return -blockedErr;
-            }
-            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
-                char attrName[128];
-                if (copyUserPath(static_cast<uintptr_t>(a1), attrName, sizeof(attrName)) == CopyPathStatus::kOk
-                        && strncmp(attrName, "security.", 9) == 0) {
-                    auditBypassIfUntrusted(layer, nr, callerPc, attrName);
-                    SfiAudit::recordEvent(
-                            layer, SfiCategory::kSelinuxAttr, SfiAction::kAllowed,
-                            SfiSeverity::kProbe, callerPc, nr, 0, 0,
-                            checkPath ? checkPath : attrName, "getxattr_security");
-                }
-            }
-            return RawSyscall::syscall6(nr, effPathPtr, a1, a2, a3, a4, a5);
-        }
+            return handleGetxattrSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
 #endif
 #ifdef __NR_fgetxattr
         case __NR_fgetxattr: {
@@ -970,28 +1217,7 @@ long handleTrappedSyscall(
         case __NR_statfs64:
 #endif
 #if defined(__NR_statfs) || defined(__NR_statfs64)
-        {
-            long effPathPtr = a0;
-            SeccompAtStatus st = prepareAtPath(
-                    AT_FDCWD, static_cast<uintptr_t>(a0),
-                    localPath, resolvedBuf, scratch, true,
-                    effPathPtr, checkPath, blockedErr);
-            if (st == SeccompAtStatus::kFault) return -EFAULT;
-            if (st == SeccompAtStatus::kBlocked) {
-                auditPathSyscall(layer, nr, ctx, checkPath, st, effPathPtr, localPath);
-                return -blockedErr;
-            }
-            if (SfiAudit::isEnabled() && !SfiAudit::isCallerSystemOrHost(callerPc)) {
-                bool redirected = (effPathPtr != reinterpret_cast<long>(localPath));
-                auditBypassIfUntrusted(layer, nr, callerPc, checkPath);
-                SfiAudit::recordEvent(
-                        layer, SfiCategory::kStatfsProbe,
-                        redirected ? SfiAction::kSpoofed : SfiAction::kAllowed,
-                        SfiSeverity::kProbe, callerPc, nr, 0, 0,
-                        checkPath ? checkPath : localPath, "statfs_probe");
-            }
-            return RawSyscall::syscall6(nr, effPathPtr, a1, a2, a3, a4, a5);
-        }
+            return handleStatfsSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
 #endif
         case __NR_rt_sigaction: {
             if (static_cast<int>(a0) == SIGSEGV && FaultTripwire::isActive()
@@ -1026,6 +1252,27 @@ long handleTrappedSyscall(
             }
             return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
         }
+#ifdef __NR_rt_sigprocmask
+        case __NR_rt_sigprocmask: {
+            int how = static_cast<int>(a0);
+            size_t sigsetSz = static_cast<size_t>(a3);
+            if (g_seccomp_active && a1 != 0 && (how == SIG_BLOCK || how == SIG_SETMASK)
+                    && sigsetSz >= 4 && sigsetSz <= 16) {
+                uint8_t maskBuf[16]{};
+                if (!readUserBytes(static_cast<uintptr_t>(a1), maskBuf, sigsetSz)) {
+                    return -EFAULT;
+                }
+                size_t bitIdx = static_cast<size_t>(SIGSYS - 1);
+                size_t byteIdx = bitIdx / 8;
+                if (byteIdx < sigsetSz) {
+                    maskBuf[byteIdx] &= static_cast<uint8_t>(~(1U << (bitIdx % 8)));
+                }
+                return RawSyscall::syscall6(
+                        nr, a0, reinterpret_cast<long>(maskBuf), a2, a3, a4, a5);
+            }
+            return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
+        }
+#endif
         default:
             return RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
     }
@@ -1121,7 +1368,9 @@ void sigsysHandler(int sig, siginfo_t *info, void *uctx) {
     uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
 #endif
 
-    if (t_in_sigsys) {
+    SafeThreadState::ScopedSlot slotGuard;
+    SafeThreadSlot *tSlot = slotGuard.get();
+    if (tSlot != nullptr && tSlot->flags.inSigsys != 0) {
         long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
 #if defined(__aarch64__)
         uc->uc_mcontext.regs[0] = static_cast<uint64_t>(ret);
@@ -1132,12 +1381,13 @@ void sigsysHandler(int sig, siginfo_t *info, void *uctx) {
     }
 
     struct SigsysGuard {
-        SigsysGuard() { t_in_sigsys = true; }
-        ~SigsysGuard() { t_in_sigsys = false; }
-    } guard;
+        SafeThreadSlot *s;
+        explicit SigsysGuard(SafeThreadSlot *sl) : s(sl) { if (s) s->flags.inSigsys = 1; }
+        ~SigsysGuard() { if (s) s->flags.inSigsys = 0; }
+    } guard(tSlot);
 
     bool fromLibc = isPcInLibc(pc);
-    if (fromLibc && SeccompHook::isInTrustedGate()) {
+    if (fromLibc && tSlot != nullptr && tSlot->flags.trustedGateDepth > 0) {
         long ret = RawSyscall::syscall6(nr, a0, a1, a2, a3, a4, a5);
 #if defined(__aarch64__)
         uc->uc_mcontext.regs[0] = static_cast<uint64_t>(ret);
@@ -1166,6 +1416,19 @@ void sigsysHandler(int sig, siginfo_t *info, void *uctx) {
 
     CallerContext ctx{effPc, lr, fp, sp};
     long ret = handleTrappedSyscall(nr, a0, a1, a2, a3, a4, a5, ctx, layer);
+#ifdef __NR_rt_sigprocmask
+    if (nr == __NR_rt_sigprocmask && ret == 0) {
+        uint64_t updatedMask = 0;
+        if (RawSyscall::syscall6(
+                    __NR_rt_sigprocmask, SIG_BLOCK, 0, reinterpret_cast<long>(&updatedMask), 8) == 0) {
+            updatedMask &= ~(1ULL << (SIGSYS - 1));
+            memcpy(&uc->uc_sigmask, &updatedMask,
+                   sizeof(uc->uc_sigmask) < sizeof(updatedMask)
+                           ? sizeof(uc->uc_sigmask)
+                           : sizeof(updatedMask));
+        }
+    }
+#endif
 #if defined(__aarch64__)
     uc->uc_mcontext.regs[0] = static_cast<uint64_t>(ret);
 #elif defined(__arm__)
@@ -1225,6 +1488,17 @@ std::vector<sock_filter> buildSeccompFilter(
     // Load syscall number.
     prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)));
 
+    // Fast-path allow prctl(PR_SET_VMA, ...) used heavily by bionic/scudo.
+    prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 6));
+    prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+            static_cast<uint32_t>(offsetof(struct seccomp_data, args[0])) + 4));
+    prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3));
+    prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+            static_cast<uint32_t>(offsetof(struct seccomp_data, args[0]))));
+    prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_VMA, 0, 1));
+    prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)));
+
     // Tier A: Allow libc.so directly, trap untrusted/raw callers.
     static const uint32_t kUntrustedOnlySyscalls[] = {
         __NR_mkdirat,
@@ -1251,10 +1525,37 @@ std::vector<sock_filter> buildSeccompFilter(
 #ifdef __NR_getresuid32
         __NR_getresuid32,
 #endif
+#ifdef __NR_getgid
+        __NR_getgid,
+#endif
+#ifdef __NR_getegid
+        __NR_getegid,
+#endif
+#ifdef __NR_getgid32
+        __NR_getgid32,
+#endif
+#ifdef __NR_getegid32
+        __NR_getegid32,
+#endif
+#ifdef __NR_getresgid
+        __NR_getresgid,
+#endif
+#ifdef __NR_getresgid32
+        __NR_getresgid32,
+#endif
+#ifdef __NR_fstat
+        __NR_fstat,
+#endif
+#ifdef __NR_fstat64
+        __NR_fstat64,
+#endif
+        __NR_getdents64,
         __NR_madvise,
+#ifdef __NR_rt_sigprocmask
+        __NR_rt_sigprocmask,
+#endif
     };
     static const uint32_t kAuditExtraSyscalls[] = {
-        __NR_getdents64,
         __NR_write,
         __NR_pread64,
 #ifdef __NR_getppid
@@ -1297,6 +1598,9 @@ std::vector<sock_filter> buildSeccompFilter(
         __NR_statx,
 #endif
         __NR_readlinkat,
+#ifdef __NR_getcwd
+        __NR_getcwd,
+#endif
         __NR_mincore,
         __NR_msync,
         __NR_mlock,
@@ -1374,17 +1678,29 @@ std::vector<sock_filter> buildSeccompFilter(
 } // namespace
 
 SeccompHook::ScopedTrustedGate::ScopedTrustedGate() {
-    ++t_trusted_gate_depth;
+    SafeThreadSlot *s = SafeThreadState::acquire();
+    if (s) {
+        ++s->flags.trustedGateDepth;
+    }
 }
 
 SeccompHook::ScopedTrustedGate::~ScopedTrustedGate() {
-    if (t_trusted_gate_depth > 0) {
-        --t_trusted_gate_depth;
+    SafeThreadSlot *s = SafeThreadState::findCurrent();
+    if (s) {
+        if (s->flags.trustedGateDepth > 0) {
+            --s->flags.trustedGateDepth;
+        }
+        SafeThreadState::release(s);
     }
 }
 
 bool SeccompHook::isInTrustedGate() {
-    return t_trusted_gate_depth > 0;
+    SafeThreadSlot *s = SafeThreadState::findCurrent();
+    return s != nullptr && s->flags.trustedGateDepth > 0;
+}
+
+bool SeccompHook::isActive() {
+    return g_seccomp_active;
 }
 
 void SeccompHook::registerPltHooks() {
@@ -1396,6 +1712,9 @@ void SeccompHook::registerPltHooks() {
     };
     regSig("sigaction", reinterpret_cast<void *>(new_sigaction), &orig_sigaction);
     regSig("sigaction64", reinterpret_cast<void *>(new_sigaction64), &orig_sigaction64);
+    regSig("sigprocmask", reinterpret_cast<void *>(new_sigprocmask), &orig_sigprocmask);
+    PltHook::registerHook("libc.so", "pthread_sigmask", reinterpret_cast<void *>(new_pthread_sigmask),
+                          reinterpret_cast<void **>(&orig_pthread_sigmask));
 }
 
 bool SeccompHook::init() {
@@ -1440,7 +1759,7 @@ bool SeccompHook::init() {
     struct sigaction sa{};
     sa.sa_sigaction = sigsysHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
 
     if (callSigaction(SIGSYS, &sa, &prevSa) != 0) {
         ALOGE("SeccompHook: Failed to install SIGSYS handler errno=%d", errno);

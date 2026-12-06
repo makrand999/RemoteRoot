@@ -110,6 +110,10 @@ public class IOCore {
         String displayDataDir = getDisplayDataDir(ai.packageName);
         String displayDeDataDir = getDisplayDeDataDir(ai.packageName);
         ai.dataDir = displayDataDir;
+        int hostUid = BlackBoxCore.getHostUid();
+        if (hostUid > 0 && ai.uid >= 10000) {
+            ai.uid = hostUid;
+        }
         if (!TextUtils.isEmpty(ai.sourceDir) && ai.sourceDir.contains("/blackbox/data/app/")) {
             String displayAppDir = getDisplayAppDir(ai.packageName);
             String realAppDir = BEnvironment.getAppDir(ai.packageName).getAbsolutePath();
@@ -424,9 +428,18 @@ public class IOCore {
                 BEnvironment.getVirtualRoot().getAbsolutePath(),
                 externalRoot != null ? externalRoot.getAbsolutePath() : null,
                 BlackBoxCore.get().isHideRoot());
-        boolean sfiAudit = BlackBoxCore.get().isSfiAuditEnabled() || getSfiAuditMarkerFile().exists();
+        org.json.JSONObject runArm = top.niunaijun.blackbox.bridge.runs.RunArmConfig
+                .readForGuest(packageName, top.niunaijun.blackbox.app.BActivityThread.getUserId());
+        boolean runSfiArmed = top.niunaijun.blackbox.bridge.runs.RunArmConfig.hasProbe(runArm, "sfi_audit");
+        boolean sfiAudit = runSfiArmed || BlackBoxCore.get().isSfiAuditEnabled() || getSfiAuditMarkerFile().exists();
         if (sfiAudit) {
-            File traceFile = getSfiAuditTraceFile(packageName);
+            File traceFile;
+            String armedPath = runSfiArmed && runArm != null ? runArm.optString("sfi_trace_path", "") : "";
+            if (!armedPath.isEmpty()) {
+                traceFile = new File(armedPath);
+            } else {
+                traceFile = getSfiAuditTraceFile(packageName);
+            }
             File parent = traceFile.getParentFile();
             if (parent != null && !parent.exists()) {
                 FileUtils.mkdirs(parent.getAbsolutePath());

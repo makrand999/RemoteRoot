@@ -549,6 +549,21 @@ bool isBlockedOverlayPath(const char *path) {
             || strstr(path, "systemui") != nullptr;
 }
 
+static constexpr size_t kMaxExtraHiddenRanges = 32;
+static struct { uintptr_t start; uintptr_t end; } g_extra_hidden[kMaxExtraHiddenRanges];
+static std::atomic<size_t> g_extra_hidden_count{0};
+
+static bool overlapsExtraHiddenRange(uintptr_t start, uintptr_t end) {
+    size_t n = g_extra_hidden_count.load(std::memory_order_acquire);
+    if (n > kMaxExtraHiddenRanges) n = kMaxExtraHiddenRanges;
+    for (size_t i = 0; i < n; ++i) {
+        if (start < g_extra_hidden[i].end && end > g_extra_hidden[i].start) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool lineRevealsHostSafe(const char *line, size_t lineLen, const SafeIOState &st) {
     if (st.hostPkgLen > 0 && containsSubstring(line, lineLen, st.hostPkg, st.hostPkgLen)) {
         return true;
@@ -558,6 +573,25 @@ bool lineRevealsHostSafe(const char *line, size_t lineLen, const SafeIOState &st
     }
     if (containsSubstring(line, lineLen, "libblackbox.so", 14)) {
         return true;
+    }
+    if (g_extra_hidden_count.load(std::memory_order_acquire) > 0 && lineLen > 4) {
+        uintptr_t s = 0, e = 0;
+        size_t i = 0;
+        while (i < lineLen && std::isxdigit(static_cast<unsigned char>(line[i]))) {
+            unsigned char c = static_cast<unsigned char>(line[i++]);
+            s = (s << 4) | (c <= '9' ? (c - '0') : (c <= 'F' ? (10 + c - 'A') : (10 + c - 'a')));
+        }
+        if (i > 0 && i < lineLen && line[i] == '-') {
+            ++i;
+            size_t eStart = i;
+            while (i < lineLen && std::isxdigit(static_cast<unsigned char>(line[i]))) {
+                unsigned char c = static_cast<unsigned char>(line[i++]);
+                e = (e << 4) | (c <= '9' ? (c - '0') : (c <= 'F' ? (10 + c - 'A') : (10 + c - 'a')));
+            }
+            if (i > eStart && e > s && overlapsExtraHiddenRange(s, e)) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -640,6 +674,8 @@ enum class ProcFilterMode {
     kStatus,
     kComm,
     kStat,
+    kEnviron,
+    kAttrCurrent,
 };
 
 bool commRevealsHostSafe(const char *comm, size_t commLen, const SafeIOState &st) {
@@ -905,6 +941,29 @@ bool processFilteredLine(
             }
             return writeLineWithNewline(outFd, uidLine, pos);
         }
+        if (st.virtualUid > 0 && st.hostUid > 0 && lineLen >= 7 && memcmp(line, "Groups:", 7) == 0) {
+            char hostNum[32];
+            char virtNum[32];
+            size_t hostNumLen = formatUint(hostNum, sizeof(hostNum), static_cast<unsigned long>(st.hostUid));
+            size_t virtNumLen = formatUint(virtNum, sizeof(virtNum), static_cast<unsigned long>(st.virtualUid));
+            char outLine[256];
+            size_t pos = 0;
+            size_t i = 0;
+            while (i < lineLen && pos + 1 < sizeof(outLine)) {
+                if (i + hostNumLen <= lineLen && memcmp(line + i, hostNum, hostNumLen) == 0
+                        && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t')
+                        && (i + hostNumLen == lineLen || line[i + hostNumLen] == ' ' || line[i + hostNumLen] == '\t')) {
+                    if (pos + virtNumLen < sizeof(outLine)) {
+                        memcpy(outLine + pos, virtNum, virtNumLen);
+                        pos += virtNumLen;
+                    }
+                    i += hostNumLen;
+                } else {
+                    outLine[pos++] = line[i++];
+                }
+            }
+            return writeLineWithNewline(outFd, outLine, pos);
+        }
         if (lineLen >= 10 && memcmp(line, "TracerPid:", 10) == 0) {
             return writeLineWithNewline(outFd, "TracerPid:\t0", 12);
         }
@@ -945,6 +1004,34 @@ bool processFilteredLine(
             return writeLineWithNewline(outFd, guestComm, guestCommLen);
         }
         return writeLineWithNewline(outFd, line, lineLen);
+    }
+
+    if (mode == ProcFilterMode::kAttrCurrent) {
+        if (st.virtualUid > 0) {
+            const char *s0 = nullptr;
+            for (size_t i = 0; i + 4 <= lineLen; ++i) {
+                if (memcmp(line + i, ":s0:", 4) == 0) {
+                    s0 = line + i + 4;
+                    break;
+                }
+            }
+            if (s0 != nullptr) {
+                int appId = st.virtualUid % 100000;
+                int c1 = appId & 0xff;
+                int c2 = 256 + ((appId >> 8) & 0xff);
+                char rewritten[256];
+                size_t prefixLen = static_cast<size_t>(s0 - line);
+                if (prefixLen + 32 < sizeof(rewritten)) {
+                    memcpy(rewritten, line, prefixLen);
+                    int n = snprintf(rewritten + prefixLen, sizeof(rewritten) - prefixLen,
+                                     "c%d,c%d,c512,c768", c1, c2);
+                    if (n > 0) {
+                        return writeAllSyscall(outFd, rewritten, prefixLen + static_cast<size_t>(n));
+                    }
+                }
+            }
+        }
+        return writeAllSyscall(outFd, line, lineLen);
     }
 
     if (mode == ProcFilterMode::kStat) {
@@ -1241,7 +1328,8 @@ bool isProcSpoofEntryImpl(const SafeIOState &st, const char *norm, size_t normLe
     if (!parseProcPathEx(norm, normLen, getpid(), pidStart, pidLen, isSelf, entry, entryLen)) {
         return false;
     }
-    if (!entry || entryLen == 0 || memchr(entry, '/', entryLen) != nullptr) {
+    bool isAttrCurrent = (entryLen == 12 && memcmp(entry, "attr/current", 12) == 0);
+    if (!entry || entryLen == 0 || (!isAttrCurrent && memchr(entry, '/', entryLen) != nullptr)) {
         return false;
     }
     if (st.procDirLen == 0 || st.hostPkgLen == 0) {
@@ -1289,6 +1377,12 @@ bool isProcSpoofEntryImpl(const SafeIOState &st, const char *norm, size_t normLe
     } else if (eq("stat")) {
         mode = ProcFilterMode::kStat;
         matched = true;
+    } else if (eq("environ")) {
+        mode = ProcFilterMode::kEnviron;
+        matched = true;
+    } else if (isAttrCurrent) {
+        mode = ProcFilterMode::kAttrCurrent;
+        matched = true;
     } else if (isCmdline) {
         matched = true;
     }
@@ -1321,17 +1415,53 @@ bool isProcSpoofEntryImpl(const SafeIOState &st, const char *norm, size_t normLe
     memcpy(outBuf + pos, st.procDir, st.procDirLen);
     pos += st.procDirLen;
     outBuf[pos++] = '/';
-    memcpy(outBuf + pos, entry, entryLen);
-    pos += entryLen;
+    for (size_t i = 0; i < entryLen; ++i) {
+        outBuf[pos++] = (entry[i] == '/') ? '_' : entry[i];
+    }
     outBuf[pos++] = '.';
     outBuf[pos++] = '~';
     memcpy(outBuf + pos, slotNum, slotNumLen);
     pos += slotNumLen;
     outBuf[pos] = '\0';
 
+    if (mode == ProcFilterMode::kEnviron) {
+        int inFd = static_cast<int>(RawSyscall::syscall6(__NR_openat, AT_FDCWD, reinterpret_cast<long>(norm), O_RDONLY | O_CLOEXEC, 0));
+        if (inFd < 0) return false;
+        int outFd = static_cast<int>(RawSyscall::syscall6(__NR_openat, AT_FDCWD, reinterpret_cast<long>(outBuf), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+        if (outFd < 0) {
+            RawSyscall::syscall6(__NR_close, inFd);
+            return false;
+        }
+        char buf[4096];
+        char entryBuf[4096];
+        size_t eLen = 0;
+        for (;;) {
+            long n = RawSyscall::syscall6(__NR_read, inFd, reinterpret_cast<long>(buf), sizeof(buf));
+            if (n <= 0) break;
+            for (long i = 0; i < n; ++i) {
+                char c = buf[i];
+                if (c == '\0') {
+                    if (eLen > 0 && !lineRevealsHostSafe(entryBuf, eLen, st)
+                            && !containsSubstring(entryBuf, eLen, "BLACKBOX_", 9)) {
+                        writeAllSyscall(outFd, entryBuf, eLen);
+                        const char nul = '\0';
+                        writeAllSyscall(outFd, &nul, 1);
+                    }
+                    eLen = 0;
+                } else if (eLen + 1 < sizeof(entryBuf)) {
+                    entryBuf[eLen++] = c;
+                }
+            }
+        }
+        RawSyscall::syscall6(__NR_close, outFd);
+        RawSyscall::syscall6(__NR_close, inFd);
+        return true;
+    }
+
     if (mode == ProcFilterMode::kLineFilter || mode == ProcFilterMode::kSmaps
             || mode == ProcFilterMode::kMounts || mode == ProcFilterMode::kStatus
-            || mode == ProcFilterMode::kComm || mode == ProcFilterMode::kStat) {
+            || mode == ProcFilterMode::kComm || mode == ProcFilterMode::kStat
+            || mode == ProcFilterMode::kAttrCurrent) {
         return buildFilteredProcFileSafe(norm, outBuf, mode, st);
     }
     return false;
@@ -1686,22 +1816,32 @@ const char *IO::redirectPathSafe(const char *path, char *outBuf, size_t outCap) 
 }
 
 const char *IO::resolveAtPathSafe(int dirfd, const char *path, char *outBuf, size_t outCap) {
-    if (!path || path[0] == '\0' || path[0] == '/' || dirfd == AT_FDCWD || dirfd < 0 || !outBuf || outCap == 0) {
+    if (!path || path[0] == '\0' || path[0] == '/' || !outBuf || outCap == 0) {
         return path;
     }
-    char fdLink[64];
-    static const char kFdPrefix[] = "/proc/self/fd/";
-    size_t p = sizeof(kFdPrefix) - 1;
-    memcpy(fdLink, kFdPrefix, p);
-    formatUint(fdLink + p, sizeof(fdLink) - p, static_cast<unsigned long>(dirfd));
-
     char baseBuf[PATH_MAX];
-    long n = RawSyscall::syscall6(__NR_readlinkat, AT_FDCWD, reinterpret_cast<long>(fdLink),
-                                  reinterpret_cast<long>(baseBuf), sizeof(baseBuf) - 1);
-    if (n <= 0 || baseBuf[0] != '/') {
+    if (dirfd == AT_FDCWD) {
+        long n = RawSyscall::syscall6(__NR_getcwd, reinterpret_cast<long>(baseBuf), sizeof(baseBuf) - 1);
+        if (n <= 0 || baseBuf[0] != '/') {
+            return path;
+        }
+        baseBuf[sizeof(baseBuf) - 1] = '\0';
+    } else if (dirfd >= 0) {
+        char fdLink[64];
+        static const char kFdPrefix[] = "/proc/self/fd/";
+        size_t p = sizeof(kFdPrefix) - 1;
+        memcpy(fdLink, kFdPrefix, p);
+        formatUint(fdLink + p, sizeof(fdLink) - p, static_cast<unsigned long>(dirfd));
+
+        long n = RawSyscall::syscall6(__NR_readlinkat, AT_FDCWD, reinterpret_cast<long>(fdLink),
+                                      reinterpret_cast<long>(baseBuf), sizeof(baseBuf) - 1);
+        if (n <= 0 || baseBuf[0] != '/') {
+            return path;
+        }
+        baseBuf[static_cast<size_t>(n)] = '\0';
+    } else {
         return path;
     }
-    baseBuf[static_cast<size_t>(n)] = '\0';
 
     char baseNorm[PATH_MAX];
     size_t baseLen = normalizePathBuf(baseBuf, baseNorm, sizeof(baseNorm));
@@ -2072,6 +2212,56 @@ int IO::getHostUid() {
 int IO::getVirtualUid() {
     ScopedSafeState guard;
     return guard.get().virtualUid;
+}
+
+void IO::addExtraHiddenRange(uintptr_t start, uintptr_t end) {
+    if (start == 0 || end <= start) return;
+    size_t idx = g_extra_hidden_count.fetch_add(1, std::memory_order_acq_rel);
+    if (idx < kMaxExtraHiddenRanges) {
+        g_extra_hidden[idx].start = start;
+        g_extra_hidden[idx].end = end;
+    }
+}
+
+bool IO::spoofThreadNameIfHost(char *nameBuf16) {
+    if (!nameBuf16) return false;
+    ScopedSafeState guard;
+    const SafeIOState &st = guard.get();
+    if (st.guestPkgLen == 0 || st.hostPkgLen == 0) return false;
+    size_t len = strnlen(nameBuf16, 16);
+    if (!commRevealsHostSafe(nameBuf16, len, st)) return false;
+    const char *guestComm = nullptr;
+    size_t guestCommLen = 0;
+    resolveGuestComm(st, guestComm, guestCommLen);
+    if (!guestComm || guestCommLen == 0) return false;
+    if (guestCommLen > 15) guestCommLen = 15;
+    memcpy(nameBuf16, guestComm, guestCommLen);
+    nameBuf16[guestCommLen] = '\0';
+    return true;
+}
+
+bool IO::isProcSpoofFd(int fd) {
+    if (fd < 0) return false;
+    char procDirCopy[PATH_MAX];
+    size_t procDirLen = 0;
+    {
+        ScopedSafeState guard;
+        const SafeIOState &st = guard.get();
+        if (st.procDirLen == 0 || st.procDirLen >= sizeof(procDirCopy)) return false;
+        memcpy(procDirCopy, st.procDir, st.procDirLen);
+        procDirLen = st.procDirLen;
+    }
+    char fdLink[64];
+    static const char kFdPrefix[] = "/proc/self/fd/";
+    size_t p = sizeof(kFdPrefix) - 1;
+    memcpy(fdLink, kFdPrefix, p);
+    formatUint(fdLink + p, sizeof(fdLink) - p, static_cast<unsigned long>(fd));
+
+    char target[PATH_MAX];
+    long n = RawSyscall::syscall6(__NR_readlinkat, AT_FDCWD, reinterpret_cast<long>(fdLink),
+                                  reinterpret_cast<long>(target), sizeof(target) - 1);
+    if (n <= 0 || static_cast<size_t>(n) <= procDirLen) return false;
+    return memcmp(target, procDirCopy, procDirLen) == 0 && target[procDirLen] == '/';
 }
 
 void IO::init(JNIEnv *env) {

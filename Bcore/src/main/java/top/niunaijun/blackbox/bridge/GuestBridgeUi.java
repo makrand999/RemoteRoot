@@ -493,6 +493,106 @@ public final class GuestBridgeUi {
                 return error("eval_failed: " + e.getMessage());
             }
         }
+        if ("traffic_configure".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestTrafficCollector.configure(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("traffic_configure_failed: " + e.getMessage());
+            }
+        }
+        if ("traffic_read".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestTrafficCollector.read(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("traffic_read_failed: " + e.getMessage());
+            }
+        }
+        if ("traffic_clear".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                top.niunaijun.blackbox.bridge.scripts.GuestTrafficCollector.clear();
+                return value(new JSONObject().put("cleared", true));
+            } catch (Exception e) {
+                return error("traffic_clear_failed: " + e.getMessage());
+            }
+        }
+        if ("hooks_inspect".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                JSONObject a = new JSONObject(request.getString("args", "{}"));
+                boolean includeMethods = a.optBoolean("include_methods", false);
+                JSONObject nativeInv = new JSONObject(NativeCore.getNativeHookInventory());
+                JSONArray javaHooks = top.niunaijun.blackbox.fake.hook.HookManager.get()
+                        .snapshotBuiltinHooks(includeMethods);
+                return value(new JSONObject()
+                        .put("live", true)
+                        .put("package_name", BActivityThread.getAppPackageName())
+                        .put("user_id", BActivityThread.getUserId())
+                        .put("process_name", BActivityThread.getAppProcessName())
+                        .put("pid", android.os.Process.myPid())
+                        .put("native_inventory", nativeInv)
+                        .put("java_hooks", javaHooks)
+                        .put("dynamic_hook_status", top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime.buildStatusJson())
+                        .put("script_status", top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.buildStatusJson()));
+            } catch (Exception e) {
+                return error("hooks_inspect_failed: " + e.getMessage());
+            }
+        }
+        if ("hooks_set_builtin".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                JSONObject a = new JSONObject(request.getString("args", "{}"));
+                String hookId = a.optString("hook_id", "").trim();
+                boolean enabled = a.optBoolean("enabled", true);
+                boolean appliedLive = false;
+                boolean requiresRestart = false;
+                if ("ProxyStealthHook".equals(hookId)) {
+                    NativeCore.setProxyStealthEnabled(enabled);
+                    appliedLive = true;
+                } else if ("SeccompHook".equals(hookId)
+                        || "LinkerHook".equals(hookId)
+                        || "FaultTripwire".equals(hookId)
+                        || "StackTraceHook".equals(hookId)
+                        || "FileSystemHook".equals(hookId)
+                        || "UnixFileSystemHook".equals(hookId)) {
+                    NativeCore.setNativeHookDisabled(hookId, !enabled);
+                    requiresRestart = true;
+                } else {
+                    appliedLive = top.niunaijun.blackbox.fake.hook.HookManager.get()
+                            .setBuiltinHookEnabled(hookId, enabled);
+                }
+                return value(new JSONObject()
+                        .put("hook_id", hookId)
+                        .put("enabled", enabled)
+                        .put("applied_live", appliedLive)
+                        .put("requires_restart", requiresRestart)
+                        .put("pid", android.os.Process.myPid()));
+            } catch (Exception e) {
+                return error("hooks_toggle_failed: " + e.getMessage());
+            }
+        }
+        if ("plugins_actions".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.listPluginActions(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("plugins_actions_failed: " + e.getMessage());
+            }
+        }
+        if ("plugins_invoke".equals(command)) {
+            if (SystemClock.elapsedRealtime() >= request.getLong("deadline")) return error("deadline_exceeded");
+            try {
+                return value(top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.invokePluginAction(
+                        new JSONObject(request.getString("args", "{}"))));
+            } catch (Exception e) {
+                return error("plugins_invoke_failed: " + e.getMessage());
+            }
+        }
         CompletableFuture<Bundle> result = new CompletableFuture<>();
         long deadline = request.getLong("deadline");
         MAIN.post(() -> {

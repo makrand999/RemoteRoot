@@ -165,6 +165,31 @@ const char *basenameOf(const char *name) {
     return slash ? (slash + 1) : name;
 }
 
+bool isUidSymbol(const char *symName) {
+    return strcmp(symName, "getuid") == 0
+            || strcmp(symName, "geteuid") == 0
+            || strcmp(symName, "getresuid") == 0;
+}
+
+bool shouldPreserveKernelUidInModule(const char *moduleName) {
+    if (!moduleName || moduleName[0] == '\0') {
+        return false;
+    }
+    const char *base = basenameOf(moduleName);
+    return strcmp(base, "libaudioclient.so") == 0
+            || strcmp(base, "libaudioclient_aidl_conversion.so") == 0
+            || strcmp(base, "libaaudio.so") == 0
+            || strcmp(base, "libaaudio_internal.so") == 0
+            || strcmp(base, "libmedia.so") == 0
+            || strcmp(base, "libmedia_jni.so") == 0
+            || strcmp(base, "libmediandk.so") == 0
+            || strcmp(base, "libmediautils.so") == 0
+            || strcmp(base, "libOpenSLES.so") == 0
+            || strcmp(base, "libwilhelm.so") == 0
+            || strcmp(base, "libaudiopolicy.so") == 0
+            || strcmp(base, "libbinder.so") == 0;
+}
+
 size_t patchRelocEntry(
         const struct dl_phdr_info *info,
         ElfW(Addr) rOffset,
@@ -192,6 +217,9 @@ size_t patchRelocEntry(
         }
         replacement = singlePatch->replacement;
     } else {
+        if (isUidSymbol(symName) && shouldPreserveKernelUidInModule(info->dlpi_name)) {
+            return 0;
+        }
         auto it = g_symbol_replacements.find(symName);
         if (it == g_symbol_replacements.end()) {
             return 0;
@@ -583,4 +611,15 @@ void PltHook::applyAll() {
     if (patched > 0) {
         ALOGD("PltHook: Patched %zu GOT slots", patched);
     }
+}
+
+std::vector<std::string> PltHook::listRegisteredSymbols() {
+    std::lock_guard<std::mutex> lock(g_plt_mutex);
+    std::vector<std::string> out;
+    out.reserve(g_symbol_replacements.size());
+    for (const auto &kv : g_symbol_replacements) {
+        out.push_back(kv.first);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }

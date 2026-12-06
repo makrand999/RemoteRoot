@@ -90,6 +90,7 @@ public final class TransportService extends Service {
 
     private static volatile boolean runnerArmed;
     private static volatile String activeAdbAddress = "";
+    private static volatile String activeLocalAdbAddress = "";
     private static volatile String vpsStatus = "";
 
     static final String HEADLESS = "lab_headless";
@@ -112,6 +113,10 @@ public final class TransportService extends Service {
 
     static String getAdbListenAddress() {
         return activeAdbAddress;
+    }
+
+    static String getLocalAdbListenAddress() {
+        return activeLocalAdbAddress;
     }
 
     static String getVpsStatus() {
@@ -432,6 +437,7 @@ public final class TransportService extends Service {
         stopped = true;
         runnerArmed = false;
         activeAdbAddress = "";
+        activeLocalAdbAddress = "";
         vpsStatus = "";
         if (connectivity != null) {
             if (defaultCallbackRegistered) {
@@ -467,6 +473,7 @@ public final class TransportService extends Service {
         if (stopped || adbServer == null) return;
         adbServer.sync(Tailnet.current(this));
         activeAdbAddress = adbServer.getListenAddress();
+        activeLocalAdbAddress = adbServer.getLocalListenAddress();
     }
 
     private void tick() {
@@ -527,9 +534,14 @@ public final class TransportService extends Service {
 
     private void refreshSummaryNotification() {
         String adb = activeAdbAddress;
+        String local = activeLocalAdbAddress;
         String vps = vpsStatus;
-        if (!adb.isEmpty()) {
+        if (!adb.isEmpty() && !local.isEmpty()) {
+            updateNotification("ADB: " + adb + " | Local: " + local + (vps.isEmpty() ? "" : " | " + vps));
+        } else if (!adb.isEmpty()) {
             updateNotification("ADB: " + adb + (vps.isEmpty() ? "" : " | " + vps));
+        } else if (!local.isEmpty()) {
+            updateNotification("Local ADB: " + local + (vps.isEmpty() ? "" : " | " + vps));
         } else if (!vps.isEmpty()) {
             updateNotification(vps);
         }

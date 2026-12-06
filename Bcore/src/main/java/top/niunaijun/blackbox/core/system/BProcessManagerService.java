@@ -98,6 +98,11 @@ public class BProcessManagerService implements ISystemService {
                 app = null;
             } else {
                 app.pid = getPid(BlackBoxCore.getContext(), ProxyManifest.getProcessName(app.bpid));
+                top.niunaijun.blackbox.bridge.runs.RunSessionManager runMgr =
+                        top.niunaijun.blackbox.bridge.runs.RunSessionManager.getIfInitialized();
+                if (runMgr != null) {
+                    runMgr.onProcessAttached(app);
+                }
             }
         }
         return app;
@@ -212,6 +217,11 @@ public class BProcessManagerService implements ISystemService {
             removeProc(record);
             BNotificationManagerService.get().deletePackageNotification(record.getPackageName(), record.userId);
         }
+        top.niunaijun.blackbox.bridge.runs.RunSessionManager runMgr =
+                top.niunaijun.blackbox.bridge.runs.RunSessionManager.getIfInitialized();
+        if (runMgr != null) {
+            runMgr.onProcessDied(record);
+        }
     }
 
     public ProcessRecord findProcessRecord(String packageName, String processName, int userId) {
@@ -225,6 +235,35 @@ public class BProcessManagerService implements ISystemService {
         }
     }
 
+    private static void finishAndRemoveProxyTasks(int bpid) {
+        if (bpid < 0 || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.LOLLIPOP) return;
+        try {
+            ActivityManager am = (ActivityManager) BlackBoxCore.getContext().getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return;
+            String proxyClass = ProxyManifest.getProxyActivity(bpid);
+            List<ActivityManager.AppTask> tasks = am.getAppTasks();
+            if (tasks == null) return;
+            for (ActivityManager.AppTask task : tasks) {
+                try {
+                    ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                    if (info == null) continue;
+                    boolean match = false;
+                    if (info.baseIntent != null && info.baseIntent.getComponent() != null
+                            && proxyClass.equals(info.baseIntent.getComponent().getClassName())) {
+                        match = true;
+                    } else if (info.baseActivity != null && proxyClass.equals(info.baseActivity.getClassName())) {
+                        match = true;
+                    } else if (info.topActivity != null && proxyClass.equals(info.topActivity.getClassName())) {
+                        match = true;
+                    }
+                    if (match) {
+                        task.finishAndRemoveTask();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public void killAllByPackageName(String packageName) {
         synchronized (mProcessLock) {
             synchronized (mPidsSelfLocked) {
@@ -235,6 +274,7 @@ public class BProcessManagerService implements ISystemService {
                     if (appId == appId1) {
                         mProcessMap.remove(processRecord.buid);
                         tmp.remove(processRecord);
+                        finishAndRemoveProxyTasks(processRecord.bpid);
                         processRecord.kill();
                     }
                 }
@@ -251,6 +291,7 @@ public class BProcessManagerService implements ISystemService {
             if (process == null)
                 return;
             for (ProcessRecord value : process.values()) {
+                finishAndRemoveProxyTasks(value.bpid);
                 value.kill();
                 synchronized (mPidsSelfLocked) {
                     mPidsSelfLocked.remove(value);

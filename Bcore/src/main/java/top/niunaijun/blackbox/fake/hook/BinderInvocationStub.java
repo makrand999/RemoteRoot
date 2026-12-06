@@ -12,6 +12,7 @@ import java.io.FileDescriptor;
 import java.util.Map;
 
 import black.android.os.BRServiceManager;
+import top.niunaijun.blackbox.core.NativeCore;
 
 
 public abstract class BinderInvocationStub extends ClassInvocationStub implements IBinder {
@@ -74,6 +75,8 @@ public abstract class BinderInvocationStub extends ClassInvocationStub implement
 
 
     protected void replaceSystemService(String name) {
+        String spoofName = (mBaseBinder != null) ? mBaseBinder.getClass().getName() : "android.os.BinderProxy";
+        NativeCore.safeRegisterStealthClassAlias(this.getClass(), spoofName, false);
         Map<String, IBinder> services = BRServiceManager.get().sCache();
         services.put(name, this);
     }

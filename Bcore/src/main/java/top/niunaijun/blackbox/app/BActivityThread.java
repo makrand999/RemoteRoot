@@ -29,18 +29,24 @@ import android.os.IInterface;
 import android.os.Looper;
 import android.os.RemoteException;
 import android.os.StrictMode;
+import android.system.Os;
 import android.text.TextUtils;
 import android.util.Log;
 import android.webkit.WebView;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.security.Security;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+
+import dalvik.system.BaseDexClassLoader;
 
 import black.android.app.ActivityThreadAppBindDataContext;
 import black.android.app.BRActivity;
@@ -71,6 +77,7 @@ import top.niunaijun.blackbox.core.CrashHandler;
 import top.niunaijun.blackbox.core.IBActivityThread;
 import top.niunaijun.blackbox.core.IOCore;
 import top.niunaijun.blackbox.core.NativeCore;
+import top.niunaijun.blackbox.core.env.BEnvironment;
 import top.niunaijun.blackbox.core.env.VirtualRuntime;
 import top.niunaijun.blackbox.core.system.user.BUserHandle;
 import top.niunaijun.blackbox.entity.AppConfig;
@@ -98,6 +105,7 @@ public class BActivityThread extends IBActivityThread.Stub {
     private static BActivityThread sBActivityThread;
     private AppBindData mBoundApplication;
     private Application mInitialApplication;
+    private static volatile Object sStealthDexReporterProxy;
 
     @Override
     public Bundle bridgeUi(Bundle request) {
@@ -429,6 +437,7 @@ public class BActivityThread extends IBActivityThread.Stub {
         Object boundApplication = BRActivityThread.get(BlackBoxCore.mainThread()).mBoundApplication();
 
         GuestLaunchTrace.record("native_hooks_started", null);
+        applyPerAppBuiltinHookOverrides(packageName);
         NativeCore.init(Build.VERSION.SDK_INT);
         NativeCore.updateBinderUidConfig(BlackBoxCore.getHostUid(), getBUid(), false);
         IOCore.get().enableRedirect(packageName, applicationInfo);
@@ -489,6 +498,9 @@ public class BActivityThread extends IBActivityThread.Stub {
         }
         Application application;
         try {
+            if (packageContext.getClassLoader() != null) {
+                Thread.currentThread().setContextClassLoader(packageContext.getClassLoader());
+            }
             top.niunaijun.blackbox.bridge.GuestBridgePlugins.installForGuestProcess();
             top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime.installForGuestProcess(packageContext);
             top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.installForGuestProcess(packageContext);
@@ -537,6 +549,8 @@ public class BActivityThread extends IBActivityThread.Stub {
             GuestLaunchTrace.record("application_created", application.getClass().getName());
             mInitialApplication = application;
             BRActivityThread.get(BlackBoxCore.mainThread())._set_mInitialApplication(mInitialApplication);
+            clearContextCachedDirs(mInitialApplication, false);
+            installStealthDexReporter();
             ContextCompat.fix((Context) BRActivityThread.get(BlackBoxCore.mainThread()).getSystemContext());
             ContextCompat.fix(mInitialApplication);
             top.niunaijun.blackbox.bridge.scripts.GuestScriptRuntime.attachApplication(mInitialApplication);
@@ -1001,6 +1015,231 @@ public class BActivityThread extends IBActivityThread.Stub {
         return null;
     }
 
+    private static void spoofLoadedApkDataDirs(
+            Object loadedApk,
+            String displayDataDir,
+            String displayDeDataDir) {
+        if (loadedApk == null) {
+            return;
+        }
+        try {
+            if (BRLoadedApk.get(loadedApk)._check_mDataDir() != null) {
+                BRLoadedApk.get(loadedApk)._set_mDataDir(displayDataDir);
+            }
+            if (BRLoadedApk.get(loadedApk)._check_mDataDirFile() != null) {
+                BRLoadedApk.get(loadedApk)._set_mDataDirFile(new File(displayDataDir));
+            }
+            if (BRLoadedApk.get(loadedApk)._check_mCredentialProtectedDataDirFile() != null) {
+                BRLoadedApk.get(loadedApk)._set_mCredentialProtectedDataDirFile(new File(displayDataDir));
+            }
+            if (BRLoadedApk.get(loadedApk)._check_mDeviceProtectedDataDirFile() != null) {
+                BRLoadedApk.get(loadedApk)._set_mDeviceProtectedDataDirFile(new File(displayDeDataDir));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void clearContextCachedDirs(Context context, boolean clearSharedPrefs) {
+        Context cur = context;
+        int depth = 0;
+        while (cur != null && depth < 10) {
+            try {
+                if (black.android.app.BRContextImplICS.get(cur)._check_mExternalFilesDir() != null) {
+                    black.android.app.BRContextImplICS.get(cur)._set_mExternalFilesDir(null);
+                }
+                if (black.android.app.BRContextImplICS.get(cur)._check_mExternalCacheDir() != null) {
+                    black.android.app.BRContextImplICS.get(cur)._set_mExternalCacheDir(null);
+                }
+                if (black.android.app.BRContextImplKitkat.get(cur)._check_mExternalFilesDirs() != null) {
+                    black.android.app.BRContextImplKitkat.get(cur)._set_mExternalFilesDirs(null);
+                }
+                if (black.android.app.BRContextImplKitkat.get(cur)._check_mExternalCacheDirs() != null) {
+                    black.android.app.BRContextImplKitkat.get(cur)._set_mExternalCacheDirs(null);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (IOCore.shouldSpoofInternalDataDir()) {
+                for (String fieldName : new String[]{
+                        "mFilesDir", "mCacheDir", "mCodeCacheDir",
+                        "mNoBackupFilesDir", "mDatabasesDir", "mPreferencesDir"
+                }) {
+                    try {
+                        Reflector.with(cur).field(fieldName).set(null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (clearSharedPrefs) {
+                    try {
+                        Reflector.with(cur).field("mSharedPrefsPaths").set(null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            if (cur instanceof ContextWrapper) {
+                cur = ((ContextWrapper) cur).getBaseContext();
+                depth++;
+            } else {
+                break;
+            }
+        }
+    }
+
+    private static void spoofHostContextIfNeeded(
+            Context context,
+            String hostPkg,
+            String displayDataDir,
+            String displayDeDataDir) {
+        if (context == null) {
+            return;
+        }
+        clearContextCachedDirs(context, false);
+        Context cur = context;
+        int depth = 0;
+        while (cur != null && depth < 10) {
+            try {
+                Object pkgInfo = BRContextImpl.get(cur)._check_mPackageInfo() != null
+                        ? BRContextImpl.get(cur).mPackageInfo()
+                        : null;
+                if (pkgInfo != null && BRLoadedApk.get(pkgInfo)._check_mDataDir() != null) {
+                    String dataDir = BRLoadedApk.get(pkgInfo).mDataDir();
+                    if (!TextUtils.isEmpty(dataDir)
+                            && !TextUtils.isEmpty(hostPkg)
+                            && dataDir.contains(hostPkg)) {
+                        spoofLoadedApkDataDirs(pkgInfo, displayDataDir, displayDeDataDir);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (cur instanceof ContextWrapper) {
+                cur = ((ContextWrapper) cur).getBaseContext();
+                depth++;
+            } else {
+                break;
+            }
+        }
+    }
+
+    private static void spoofHostProcessContexts(String displayDataDir, String displayDeDataDir) {
+        if (!BlackBoxCore.get().isBlackProcess() || BlackBoxCore.get().isServerProcess()) {
+            return;
+        }
+        // Materialize BEnvironment host roots and host preferences before rewriting host LoadedApk/ContextImpl.
+        try {
+            BEnvironment.getVirtualRoot();
+            BEnvironment.getExternalVirtualRoot();
+            BlackBoxCore.get().isHideRoot();
+            BlackBoxCore.get().isDisableFlagSecure();
+            BlackBoxCore.get().isSfiAuditEnabled();
+        } catch (Throwable ignored) {
+        }
+
+        String hostPkg = BlackBoxCore.getHostPkg();
+        try {
+            Object mainThread = BlackBoxCore.mainThread();
+            if (mainThread != null) {
+                Map<String, WeakReference<?>> packages = BRActivityThread.get(mainThread).mPackages();
+                if (packages != null && !TextUtils.isEmpty(hostPkg)) {
+                    WeakReference<?> hostRef = packages.get(hostPkg);
+                    if (hostRef != null) {
+                        spoofLoadedApkDataDirs(hostRef.get(), displayDataDir, displayDeDataDir);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        Context hostCtx = BlackBoxCore.getContext();
+        spoofHostContextIfNeeded(hostCtx, hostPkg, displayDataDir, displayDeDataDir);
+        if (hostCtx != null) {
+            Context appCtx = hostCtx.getApplicationContext();
+            if (appCtx != null && appCtx != hostCtx) {
+                spoofHostContextIfNeeded(appCtx, hostPkg, displayDataDir, displayDeDataDir);
+            }
+        }
+    }
+
+    private static String sanitizeDexPathForReporter(
+            String dexPath,
+            String virtualRoot,
+            String hostPkg) {
+        if (TextUtils.isEmpty(dexPath)) {
+            return dexPath;
+        }
+        String mapped = NativeCore.filterReadlinkTarget(null, dexPath);
+        if (mapped == null) {
+            return null;
+        }
+        if (!TextUtils.isEmpty(virtualRoot) && mapped.startsWith(virtualRoot + "/")) {
+            mapped = mapped.substring(virtualRoot.length());
+        }
+        if (mapped.contains("/blackbox/")
+                || (!TextUtils.isEmpty(hostPkg) && mapped.contains(hostPkg))) {
+            return null;
+        }
+        return mapped;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void installStealthDexReporter() {
+        if (!BlackBoxCore.get().isBlackProcess() || BlackBoxCore.get().isServerProcess()) {
+            return;
+        }
+        try {
+            Class<?> reporterClass = Class.forName("dalvik.system.BaseDexClassLoader$Reporter");
+            Method getReporter = BaseDexClassLoader.class.getDeclaredMethod("getReporter");
+            Method setReporter = BaseDexClassLoader.class.getDeclaredMethod("setReporter", reporterClass);
+            getReporter.setAccessible(true);
+            setReporter.setAccessible(true);
+
+            final Object current = getReporter.invoke(null);
+            if (current == null || current == sStealthDexReporterProxy) {
+                return;
+            }
+            final String hostPkg = BlackBoxCore.getHostPkg();
+            final File virtualRootFile = BEnvironment.getVirtualRoot();
+            final String virtualRoot = virtualRootFile != null ? virtualRootFile.getAbsolutePath() : null;
+
+            Object proxy = Proxy.newProxyInstance(
+                    BaseDexClassLoader.class.getClassLoader(),
+                    new Class<?>[]{reporterClass},
+                    (proxyObj, method, args) -> {
+                        if ("report".equals(method.getName())
+                                && args != null
+                                && args.length == 1
+                                && args[0] instanceof Map) {
+                            Map<?, ?> rawMap = (Map<?, ?>) args[0];
+                            Map<String, String> sanitized = new LinkedHashMap<>();
+                            for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+                                if (!(entry.getKey() instanceof String)) {
+                                    continue;
+                                }
+                                String cleanPath = sanitizeDexPathForReporter(
+                                        (String) entry.getKey(), virtualRoot, hostPkg);
+                                if (cleanPath != null) {
+                                    Object val = entry.getValue();
+                                    sanitized.put(cleanPath, val instanceof String ? (String) val : "");
+                                }
+                            }
+                            if (sanitized.isEmpty()) {
+                                return null;
+                            }
+                            return method.invoke(current, Collections.unmodifiableMap(sanitized));
+                        }
+                        return method.invoke(current, args);
+                    });
+            NativeCore.safeRegisterStealthClassAlias(
+                    proxy.getClass(), "android.app.LoadedApk$DexLoadReporter", true);
+            setReporter.invoke(null, proxy);
+            sStealthDexReporterProxy = proxy;
+            Thread.UncaughtExceptionHandler ueh = Thread.getDefaultUncaughtExceptionHandler();
+            if (ueh != null && ueh.getClass().getName().startsWith("top.niunaijun.blackbox.")) {
+                NativeCore.safeRegisterStealthClassAlias(
+                        ueh.getClass(), "com.android.internal.os.RuntimeInit$KillApplicationHandler", false);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void applyGuestStealthPaths(
             String packageName,
             ApplicationInfo applicationInfo,
@@ -1014,18 +1253,7 @@ public class BActivityThread extends IBActivityThread.Stub {
             String displayDataDir = IOCore.getDisplayDataDir(packageName);
             String displayDeDataDir = IOCore.getDisplayDeDataDir(packageName);
             if (loadedApk != null) {
-                if (BRLoadedApk.get(loadedApk)._check_mDataDir() != null) {
-                    BRLoadedApk.get(loadedApk)._set_mDataDir(displayDataDir);
-                }
-                if (BRLoadedApk.get(loadedApk)._check_mDataDirFile() != null) {
-                    BRLoadedApk.get(loadedApk)._set_mDataDirFile(new File(displayDataDir));
-                }
-                if (BRLoadedApk.get(loadedApk)._check_mCredentialProtectedDataDirFile() != null) {
-                    BRLoadedApk.get(loadedApk)._set_mCredentialProtectedDataDirFile(new File(displayDataDir));
-                }
-                if (BRLoadedApk.get(loadedApk)._check_mDeviceProtectedDataDirFile() != null) {
-                    BRLoadedApk.get(loadedApk)._set_mDeviceProtectedDataDirFile(new File(displayDeDataDir));
-                }
+                spoofLoadedApkDataDirs(loadedApk, displayDataDir, displayDeDataDir);
                 if (BRLoadedApk.get(loadedApk)._check_mAppDir() != null && !TextUtils.isEmpty(applicationInfo.sourceDir)) {
                     BRLoadedApk.get(loadedApk)._set_mAppDir(applicationInfo.sourceDir);
                 }
@@ -1046,32 +1274,7 @@ public class BActivityThread extends IBActivityThread.Stub {
             }
         }
         if (packageContext != null) {
-            try {
-                if (black.android.app.BRContextImplICS.get(packageContext)._check_mExternalFilesDir() != null) {
-                    black.android.app.BRContextImplICS.get(packageContext)._set_mExternalFilesDir(null);
-                }
-                if (black.android.app.BRContextImplICS.get(packageContext)._check_mExternalCacheDir() != null) {
-                    black.android.app.BRContextImplICS.get(packageContext)._set_mExternalCacheDir(null);
-                }
-                if (black.android.app.BRContextImplKitkat.get(packageContext)._check_mExternalFilesDirs() != null) {
-                    black.android.app.BRContextImplKitkat.get(packageContext)._set_mExternalFilesDirs(null);
-                }
-                if (black.android.app.BRContextImplKitkat.get(packageContext)._check_mExternalCacheDirs() != null) {
-                    black.android.app.BRContextImplKitkat.get(packageContext)._set_mExternalCacheDirs(null);
-                }
-            } catch (Throwable ignored) {
-            }
-            if (IOCore.shouldSpoofInternalDataDir()) {
-                for (String fieldName : new String[]{
-                        "mFilesDir", "mCacheDir", "mCodeCacheDir",
-                        "mNoBackupFilesDir", "mDatabasesDir", "mPreferencesDir", "mSharedPrefsPaths"
-                }) {
-                    try {
-                        Reflector.with(packageContext).field(fieldName).set(null);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
+            clearContextCachedDirs(packageContext, true);
         }
     }
 
@@ -1097,6 +1300,17 @@ public class BActivityThread extends IBActivityThread.Stub {
             System.setProperty("java.io.tmpdir", cacheDir.getAbsolutePath());
         } catch (Throwable ignored) {
         }
+
+        try {
+            Os.setenv("TMPDIR", cacheDir.getAbsolutePath(), true);
+            Os.setenv("TEMP", cacheDir.getAbsolutePath(), true);
+            Os.setenv("TMP", cacheDir.getAbsolutePath(), true);
+            Os.setenv("HOME", displayDataDir, true);
+        } catch (Throwable ignored) {
+        }
+
+        spoofHostProcessContexts(displayDataDir, displayDeDataDir);
+        installStealthDexReporter();
 
         try {
             Object runtime = BRVMRuntime.get().getRuntime();
@@ -1327,7 +1541,8 @@ public class BActivityThread extends IBActivityThread.Stub {
         mH.post(() -> {
             Intent newIntent;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                newIntent = BRReferrerIntent.get()._new(intent, BlackBoxCore.getHostPkg());
+                String refPkg = getAppPackageName();
+                newIntent = BRReferrerIntent.get()._new(intent, (refPkg != null && !refPkg.isEmpty()) ? refPkg : BlackBoxCore.getHostPkg());
             } else {
                 newIntent = intent;
             }
@@ -1509,6 +1724,34 @@ public class BActivityThread extends IBActivityThread.Stub {
     }
 
     
+    private void applyPerAppBuiltinHookOverrides(String packageName) {
+        try {
+            String raw = top.niunaijun.blackbox.fake.frameworks.BActivityManager.get()
+                    .getDisabledBuiltinHooks(packageName);
+            if (raw == null || raw.isEmpty() || "[]".equals(raw)) return;
+            org.json.JSONArray arr = new org.json.JSONArray(raw);
+            if (arr.length() == 0) return;
+            java.util.Set<String> disabled = new java.util.HashSet<>();
+            for (int i = 0; i < arr.length(); i++) {
+                String id = arr.optString(i, "").trim();
+                if (!id.isEmpty()) disabled.add(id);
+            }
+            HookManager.get().applyDisabledHooks(disabled);
+            for (String id : disabled) {
+                if ("ProxyStealthHook".equals(id)
+                        || "SeccompHook".equals(id)
+                        || "LinkerHook".equals(id)
+                        || "FaultTripwire".equals(id)
+                        || "StackTraceHook".equals(id)
+                        || "FileSystemHook".equals(id)
+                        || "UnixFileSystemHook".equals(id)) {
+                    NativeCore.setNativeHookDisabled(id, true);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private Application createMinimalApplication(Context packageContext, String packageName) {
         try {
             Slog.d(TAG, "Creating minimal application for " + packageName);

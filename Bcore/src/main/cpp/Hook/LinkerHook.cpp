@@ -2,7 +2,10 @@
 #include "IO.h"
 #include "Log.h"
 #include "PltHook.h"
+#include "ScriptNativeHook.h"
+#include "SeccompHook.h"
 #include "Utils/AntiDetection.h"
+#include "Utils/SafeThreadState.h"
 #include "Utils/SfiAudit.h"
 #include "xdl.h"
 
@@ -26,10 +29,6 @@ void *(*orig_android_dlopen_ext)(const char *filename, int flags, const android_
 void *(*orig_dlsym)(void *handle, const char *symbol) = nullptr;
 void *(*loader_dlopen)(const char *filename, int flags, const void *caller_addr) = nullptr;
 void *(*loader_android_dlopen_ext)(const char *filename, int flags, const android_dlextinfo *extinfo, const void *caller_addr) = nullptr;
-
-thread_local bool t_in_linker_refresh = false;
-thread_local bool t_in_dlsym = false;
-thread_local bool t_in_loader_hook = false;
 
 struct IterateFilterContext {
     int (*user_cb)(struct dl_phdr_info *, size_t, void *);
@@ -73,14 +72,20 @@ const char *internCleanLinkerPath(const std::string &path) {
     return res.first->c_str();
 }
 
-void refreshAfterDlopen() {
-    if (t_in_linker_refresh) {
+void refreshAfterDlopen(const char *loadedPath = nullptr) {
+    SafeThreadState::ScopedSlot slotGuard;
+    SafeThreadSlot *slot = slotGuard.get();
+    if (slot != nullptr && slot->flags.inLinkerRefresh != 0) {
         return;
     }
-    t_in_linker_refresh = true;
+    if (slot) slot->flags.inLinkerRefresh = 1;
     PltHook::applyAll();
     IO::refreshHiddenRanges();
-    t_in_linker_refresh = false;
+    ScriptNativeHook::applyPending();
+    if (loadedPath != nullptr && loadedPath[0] != '\0') {
+        ScriptNativeHook::notifyLibraryLoaded(loadedPath);
+    }
+    if (slot) slot->flags.inLinkerRefresh = 0;
 }
 
 int new_dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data) {
@@ -126,13 +131,19 @@ int new_loader_dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, vo
     if (!orig_loader_dl_iterate_phdr) {
         return 0;
     }
-    if (!callback || t_in_loader_hook || t_in_linker_refresh) {
+    if (!callback) {
+        return orig_loader_dl_iterate_phdr(callback, data);
+    }
+    SafeThreadState::ScopedSlot slotGuard;
+    SafeThreadSlot *slot = slotGuard.get();
+    if (slot != nullptr && (slot->flags.inLoaderHook != 0 || slot->flags.inLinkerRefresh != 0)) {
         return orig_loader_dl_iterate_phdr(callback, data);
     }
     struct LoaderGuard {
-        LoaderGuard() { t_in_loader_hook = true; }
-        ~LoaderGuard() { t_in_loader_hook = false; }
-    } guard;
+        SafeThreadSlot *s;
+        explicit LoaderGuard(SafeThreadSlot *sl) : s(sl) { if (s) s->flags.inLoaderHook = 1; }
+        ~LoaderGuard() { if (s) s->flags.inLoaderHook = 0; }
+    } guard(slot);
     uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if (SfiAudit::isCallerHost(callerPc)) {
         return orig_loader_dl_iterate_phdr(callback, data);
@@ -145,13 +156,16 @@ int new_loader_dladdr(const void *addr, Dl_info *info) {
     if (!orig_loader_dladdr) {
         return 0;
     }
-    if (t_in_loader_hook || t_in_linker_refresh) {
+    SafeThreadState::ScopedSlot slotGuard;
+    SafeThreadSlot *slot = slotGuard.get();
+    if (slot != nullptr && (slot->flags.inLoaderHook != 0 || slot->flags.inLinkerRefresh != 0)) {
         return orig_loader_dladdr(addr, info);
     }
     struct LoaderGuard {
-        LoaderGuard() { t_in_loader_hook = true; }
-        ~LoaderGuard() { t_in_loader_hook = false; }
-    } guard;
+        SafeThreadSlot *s;
+        explicit LoaderGuard(SafeThreadSlot *sl) : s(sl) { if (s) s->flags.inLoaderHook = 1; }
+        ~LoaderGuard() { if (s) s->flags.inLoaderHook = 0; }
+    } guard(slot);
     uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if (SfiAudit::isCallerHost(callerPc)) {
         return orig_loader_dladdr(addr, info);
@@ -176,24 +190,57 @@ int new_loader_dladdr(const void *addr, Dl_info *info) {
     return ret;
 }
 
+bool isSeccompCoveredLibcSymbol(const char *symbol) {
+    // Tier B (kSingleGateSyscalls) in SeccompHook already traps these syscalls even
+    // when invoked directly from libc.so. Returning the genuine libc.so symbol pointer
+    // from dlsym() ensures dl_iterate_phdr / dladdr / /proc/self/maps integrity checks
+    // see an address inside libc.so instead of hidden libblackbox.so, while Seccomp
+    // still transparently intercepts every actual call.
+    if (!symbol || !SeccompHook::isActive()) {
+        return false;
+    }
+    static const char *const kCovered[] = {
+            "open", "open64", "__open_2",
+            "openat", "openat64", "__openat_2",
+            "fopen", "fopen64", "freopen", "freopen64",
+            "access", "faccessat",
+            "stat", "stat64", "lstat", "lstat64", "fstatat", "fstatat64", "statx",
+            "readlink", "__readlink_chk", "readlinkat", "__readlinkat_chk",
+            "getcwd", "__getcwd_chk",
+            "mincore", "msync", "mlock", "process_vm_readv",
+            "prctl",
+            "sigaction", "sigaction64",
+    };
+    for (const char *s : kCovered) {
+        if (strcmp(symbol, s) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void *new_dlsym(void *handle, const char *symbol) {
     if (!orig_dlsym) {
         return nullptr;
     }
     uintptr_t callerPc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    if (!t_in_dlsym && symbol != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)) {
-        t_in_dlsym = true;
-        void *rep = PltHook::findReplacement(symbol);
-        if (rep != nullptr) {
-            if (SfiAudit::isEnabled()) {
-                SfiAudit::recordEvent(
-                        SfiLayer::kDlsym, SfiCategory::kHookBypass, SfiAction::kIntercepted,
-                        SfiSeverity::kBypass, callerPc, -1, 0, 0, symbol, "dlsym_hook_bypass");
+    if (symbol != nullptr && !SfiAudit::isCallerSystemOrHost(callerPc)
+            && !isSeccompCoveredLibcSymbol(symbol)) {
+        SafeThreadState::ScopedSlot slotGuard;
+        SafeThreadSlot *slot = slotGuard.get();
+        if (slot == nullptr || slot->flags.inDlsym == 0) {
+            if (slot) slot->flags.inDlsym = 1;
+            void *rep = PltHook::findReplacement(symbol);
+            if (slot) slot->flags.inDlsym = 0;
+            if (rep != nullptr) {
+                if (SfiAudit::isEnabled()) {
+                    SfiAudit::recordEvent(
+                            SfiLayer::kDlsym, SfiCategory::kHookBypass, SfiAction::kIntercepted,
+                            SfiSeverity::kBypass, callerPc, -1, 0, 0, symbol, "dlsym_hook_bypass");
+                }
+                return rep;
             }
-            t_in_dlsym = false;
-            return rep;
         }
-        t_in_dlsym = false;
     }
     return orig_dlsym(handle, symbol);
 }
@@ -226,7 +273,7 @@ void *new_dlopen(const char *filename, int flags) {
             ? loader_dlopen(effective, flags, caller)
             : orig_dlopen(effective, flags);
     if (handle != nullptr) {
-        refreshAfterDlopen();
+        refreshAfterDlopen(effective != nullptr ? effective : filename);
     }
     return handle;
 }
@@ -254,7 +301,7 @@ void *new_android_dlopen_ext(const char *filename, int flags, const android_dlex
             ? loader_android_dlopen_ext(effective, flags, extinfo, caller)
             : orig_android_dlopen_ext(effective, flags, extinfo);
     if (handle != nullptr) {
-        refreshAfterDlopen();
+        refreshAfterDlopen(effective != nullptr ? effective : filename);
     }
     return handle;
 }

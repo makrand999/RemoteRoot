@@ -2,6 +2,7 @@
 #include "IO.h"
 #include "Log.h"
 #include "Utils/RawSyscall.h"
+#include "Utils/SafeThreadState.h"
 #include "Utils/SfiAudit.h"
 
 #include <atomic>
@@ -35,8 +36,6 @@ std::atomic<bool> g_has_prev_sigsegv{false};
 
 struct sigaction g_guest_sigsegv{};
 std::atomic<bool> g_has_guest_sigsegv{false};
-
-thread_local bool t_in_segv = false;
 
 uintptr_t extractPcFromUcontext(void *uctx) {
     if (!uctx) return 0;
@@ -119,6 +118,7 @@ bool tryMapTripwireAt(uintptr_t hintAddr, size_t pageSize, bool exactHint, Tripw
         return false;
     }
     out = TripwirePage{start, start + pageSize};
+    IO::addExtraHiddenRange(start, start + pageSize);
     return true;
 }
 
@@ -137,13 +137,24 @@ void forwardToHandler(const struct sigaction &sa, int sig, siginfo_t *info, void
 }
 
 void tripwireSigsegvHandler(int sig, siginfo_t *info, void *uctx) {
-    if (t_in_segv) {
+    SafeThreadSlot *slot = SafeThreadState::acquire();
+    if (slot != nullptr && slot->flags.inSegv != 0) {
+        SafeThreadState::release(slot);
         if (g_has_prev_sigsegv.load(std::memory_order_acquire)) {
             forwardToHandler(g_prev_sigsegv, sig, info, uctx);
         }
         return;
     }
-    t_in_segv = true;
+    if (slot != nullptr) {
+        slot->flags.inSegv = 1;
+    }
+    auto releaseSegvSlot = [&]() {
+        if (slot != nullptr) {
+            slot->flags.inSegv = 0;
+            SafeThreadState::release(slot);
+            slot = nullptr;
+        }
+    };
 
     uintptr_t faultAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
     uintptr_t pc = extractPcFromUcontext(uctx);
@@ -187,12 +198,12 @@ void tripwireSigsegvHandler(int sig, siginfo_t *info, void *uctx) {
                 memset(&g_guest_sigsegv, 0, sizeof(g_guest_sigsegv));
                 g_has_guest_sigsegv.store(false, std::memory_order_release);
             }
-            t_in_segv = false;
+            releaseSegvSlot();
             forwardToHandler(guestCopy, sig, info, uctx);
             return;
         }
         if (guestCopy.sa_handler == SIG_IGN) {
-            t_in_segv = false;
+            releaseSegvSlot();
             return;
         }
     }
@@ -202,13 +213,13 @@ void tripwireSigsegvHandler(int sig, siginfo_t *info, void *uctx) {
         bool hasPrev = ((prevCopy.sa_flags & SA_SIGINFO) != 0 && prevCopy.sa_sigaction != nullptr)
                 || (prevCopy.sa_handler != SIG_DFL && prevCopy.sa_handler != SIG_IGN && prevCopy.sa_handler != nullptr);
         if (hasPrev) {
-            t_in_segv = false;
+            releaseSegvSlot();
             forwardToHandler(prevCopy, sig, info, uctx);
             return;
         }
     }
 
-    t_in_segv = false;
+    releaseSegvSlot();
     struct sigaction dfl{};
     dfl.sa_handler = SIG_DFL;
     sigemptyset(&dfl.sa_mask);

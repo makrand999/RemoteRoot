@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="updates" path="blackbox-updates/" />
+    <external-files-path name="run_exports" path="runs/exports/" />
+    <files-path name="run_exports_internal" path="runs/exports/" />
 </paths>

@@ -31,6 +31,7 @@ import top.niunaijun.blackbox.bridge.hooks.DynamicHookContext;
 import top.niunaijun.blackbox.bridge.hooks.DynamicHookModule;
 import top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime;
 import top.niunaijun.blackbox.core.NativeCore;
+import top.niunaijun.blackbox.fake.frameworks.BActivityManager;
 import top.niunaijun.blackbox.utils.Slog;
 
 /**
@@ -86,8 +87,27 @@ public final class GuestScriptRuntime {
         }
     }
 
+    private static final class LoadedDexModule {
+        final ScriptModule module;
+        final ScriptContext context;
+        String lastSettingsJson;
+
+        LoadedDexModule(ScriptModule module, ScriptContext context, JSONObject settings) {
+            this.module = module;
+            this.context = context;
+            this.lastSettingsJson = settings == null ? "{}" : settings.toString();
+        }
+    }
+
+    private static final ConcurrentHashMap<String, LoadedDexModule> LOADED_DEX_MODULES =
+            new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, JSONObject> LIVE_SETTINGS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, AtomicLong> HIT_COUNTS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, java.util.LinkedHashMap<String, Object>> LIVE_METRICS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, JSONObject> ACTION_DEFS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, ScriptContext.ActionHandler> ACTION_HANDLERS =
+            new ConcurrentHashMap<>();
     private static final Set<String> ACTIVE_PATCH_IDS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final CopyOnWriteArrayList<IntentGuardRule> INTENT_GUARDS = new CopyOnWriteArrayList<>();
     private static final CopyOnWriteArrayList<ScriptContext.IntentInterceptor> DYNAMIC_INTENT_INTERCEPTORS =
@@ -108,9 +128,27 @@ public final class GuestScriptRuntime {
     private static volatile Set<String> sStartupSignature = Collections.emptySet();
     private static volatile JSONArray sAppliedScripts = new JSONArray();
     private static volatile boolean sCallbacksRegistered;
+    private static volatile boolean sHasConfiguredScripts;
     private static volatile long sLastFlushMs;
 
     private GuestScriptRuntime() {}
+
+    private static boolean useServerBridgeStorage() {
+        return !BlackBoxCore.get().isServerProcess() && BlackBoxCore.get().isBlackProcess();
+    }
+
+    private static JSONArray fetchScriptsForPackage(Context hostContext, String pkg) {
+        if (useServerBridgeStorage()) {
+            try {
+                String raw = BActivityManager.get().getBridgeScriptsForPackage(pkg);
+                if (raw != null && !raw.isEmpty()) {
+                    return new JSONArray(raw);
+                }
+            } catch (Throwable ignored) {}
+            return new JSONArray();
+        }
+        return BridgeScriptStore.listScriptsForPackage(hostContext, pkg);
+    }
 
     public static void installForGuestProcess(Context packageContext) {
         Context hostContext = BlackBoxCore.getContext();
@@ -130,8 +168,29 @@ public final class GuestScriptRuntime {
             } catch (Throwable ignored) {}
         }
 
-        sStartupSignature = BridgeScriptStore.collectStartupSignature(hostContext, pkg);
-        applyScriptsInternal(hostContext, pkg, userId, true);
+        JSONArray scripts = fetchScriptsForPackage(hostContext, pkg);
+        sStartupSignature = BridgeScriptStore.collectStartupSignatureFromArray(scripts);
+        applyScriptsList(hostContext, pkg, userId, scripts, true);
+
+        // If a Run Session armed the network_traffic probe, enable GuestTrafficCollector automatically
+        try {
+            JSONObject runArm = top.niunaijun.blackbox.bridge.runs.RunArmConfig.readForGuest(pkg, userId);
+            if (top.niunaijun.blackbox.bridge.runs.RunArmConfig.hasProbe(runArm, "network_traffic")) {
+                JSONObject probeCfg = runArm.optJSONObject("probe_config");
+                JSONObject netCfg = probeCfg != null ? probeCfg.optJSONObject("network_traffic") : null;
+                JSONObject trafficArgs = new JSONObject()
+                        .put("ssl_tap", true)
+                        .put("keylog", true)
+                        .put("certs", true)
+                        .put("capture_http", netCfg == null || netCfg.optBoolean("capture_http", true))
+                        .put("capture_dns", netCfg == null || netCfg.optBoolean("capture_dns", true))
+                        .put("ssl_unpin", netCfg != null && netCfg.optBoolean("ssl_unpin", false));
+                if (netCfg != null && netCfg.has("libraries")) {
+                    trafficArgs.put("libraries", netCfg.opt("libraries"));
+                }
+                GuestTrafficCollector.configure(trafficArgs);
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static void attachApplication(Application application) {
@@ -199,7 +258,7 @@ public final class GuestScriptRuntime {
         if (hostContext == null || pkg == null || pkg.isEmpty()) {
             return new JSONObject();
         }
-        applyScriptsInternal(hostContext, pkg, userId, false);
+        applyScriptsList(hostContext, pkg, userId, fetchScriptsForPackage(hostContext, pkg), false);
         ScriptUiEngine.scheduleApplyAllWindows();
         Activity resumed = ScriptUiEngine.currentResumedActivity();
         if (resumed != null) {
@@ -208,8 +267,8 @@ public final class GuestScriptRuntime {
         return buildStatusJson();
     }
 
-    private static void applyScriptsInternal(Context hostContext, String pkg, int userId, boolean startup) {
-        JSONArray scripts = BridgeScriptStore.listScriptsForPackage(hostContext, pkg);
+    private static void applyScriptsList(Context hostContext, String pkg, int userId, JSONArray scripts, boolean startup) {
+        sHasConfiguredScripts = scripts != null && scripts.length() > 0;
         List<ScriptUiEngine.UiRuleEntry> nextUiRules = new ArrayList<>();
         CopyOnWriteArrayList<ScriptSharedPrefsHook.Rule> nextPrefsRules = new CopyOnWriteArrayList<>();
         List<IntentGuardRule> nextIntentGuards = new ArrayList<>();
@@ -217,15 +276,75 @@ public final class GuestScriptRuntime {
         Set<String> nextPatchIds = new java.util.HashSet<>();
         boolean sslUnpin = false;
         boolean sslTap = false;
+        boolean sslKeylog = false;
+        boolean sslCerts = false;
+        java.util.LinkedHashSet<String> sslExtraLibs = new java.util.LinkedHashSet<>();
         JSONArray reportList = new JSONArray();
 
         if (!startup) {
             ScriptUiEngine.clearDynamicRules();
             ScriptSharedPrefsHook.clearDynamicRules();
+            NativeCore.clearGuestMemoryFreezes();
+            NativeCore.clearScriptJsCallbackHooks();
+            GuestNativeCallbackBridge.clearAll();
+            // Clear Java hooks for all scripts except currently-loaded DEX modules that remain enabled
+            Set<String> keepDexIds = new java.util.HashSet<>();
+            for (int i = 0; i < scripts.length(); i++) {
+                JSONObject s = scripts.optJSONObject(i);
+                if (s != null && s.optBoolean("enabled", true) && LOADED_DEX_MODULES.containsKey(s.optString("id"))) {
+                    keepDexIds.add(s.optString("id"));
+                }
+            }
+            // Unload DEX modules that were disabled or removed
+            for (String loadedId : new ArrayList<>(LOADED_DEX_MODULES.keySet())) {
+                if (!keepDexIds.contains(loadedId)) {
+                    LoadedDexModule loaded = LOADED_DEX_MODULES.remove(loadedId);
+                    if (loaded != null) {
+                        try {
+                            loaded.module.onUnload(loaded.context);
+                        } catch (Throwable t) {
+                            Slog.e(TAG, "ScriptModule.onUnload failed [" + loadedId + "]: " + t.getMessage(), t);
+                        }
+                    }
+                    GuestJavaHookBridge.clearScriptHooks(loadedId);
+                    // Also remove DEX action defs/handlers for unloaded module
+                    for (String k : new ArrayList<>(ACTION_DEFS.keySet())) {
+                        JSONObject def = ACTION_DEFS.get(k);
+                        if (def != null && loadedId.equals(def.optString("plugin_id"))) {
+                            ACTION_DEFS.remove(k);
+                            ACTION_HANDLERS.remove(k);
+                        }
+                    }
+                }
+            }
+            // Clear Java hooks for all non-DEX scripts (declarative java_hook + script_js) so reload doesn't duplicate
+            for (int i = 0; i < scripts.length(); i++) {
+                JSONObject s = scripts.optJSONObject(i);
+                if (s == null) continue;
+                String sid = s.optString("id");
+                if (!keepDexIds.contains(sid)) {
+                    GuestJavaHookBridge.clearScriptHooks(sid);
+                }
+            }
+            // Rebuild non-DEX action metadata cleanly while keeping DEX handlers registered at startup
+            for (String k : new ArrayList<>(ACTION_DEFS.keySet())) {
+                JSONObject def = ACTION_DEFS.get(k);
+                if (def != null && !"dex".equals(def.optString("source"))) {
+                    ACTION_DEFS.remove(k);
+                    ACTION_HANDLERS.remove(k);
+                }
+            }
         }
 
+        // Clear script network rules before iterating so both declarative network_rule and JS net.block/net.mock accumulate cleanly
+        GuestBridgePlugins.setScriptNetworkRules(Collections.emptyList());
+
         if (startup) {
+            LOADED_DEX_MODULES.clear();
             HIT_COUNTS.clear();
+            LIVE_METRICS.clear();
+            ACTION_DEFS.clear();
+            ACTION_HANDLERS.clear();
             DYNAMIC_INTENT_INTERCEPTORS.clear();
             ACTIVITY_CREATED_CALLBACKS.clear();
             ACTIVITY_RESUMED_CALLBACKS.clear();
@@ -331,6 +450,15 @@ public final class GuestScriptRuntime {
                                 break;
                             case "ssl_tap":
                                 sslTap = true;
+                                if (cfg.optBoolean("keylog", true)) sslKeylog = true;
+                                if (cfg.optBoolean("certs", true)) sslCerts = true;
+                                JSONArray extraLibs = cfg.optJSONArray("libraries");
+                                if (extraLibs != null) {
+                                    for (int k = 0; k < extraLibs.length(); k++) {
+                                        String libName = extraLibs.optString(k, "").trim();
+                                        if (!libName.isEmpty()) sslExtraLibs.add(libName);
+                                    }
+                                }
                                 break;
                             case "bound_binder":
                             case "service_method":
@@ -344,14 +472,54 @@ public final class GuestScriptRuntime {
                     }
                 }
 
+                JSONObject panelDef = script.optJSONObject("panel");
+                if (panelDef != null) {
+                    JSONArray pActions = panelDef.optJSONArray("actions");
+                    if (pActions != null) {
+                        for (int k = 0; k < pActions.length(); k++) {
+                            JSONObject act = pActions.optJSONObject(k);
+                            if (act == null) continue;
+                            String aid = act.optString("id", "").trim();
+                            if (aid.isEmpty()) continue;
+                            String actionKey = actionMapKey(id, aid);
+                            JSONObject meta = new JSONObject()
+                                    .put("plugin_id", id)
+                                    .put("action_id", aid)
+                                    .put("label", act.optString("label", aid))
+                                    .put("description", act.optString("description", ""))
+                                    .put("source", "panel");
+                            if (act.has("params")) meta.put("params", act.optJSONArray("params"));
+                            ACTION_DEFS.put(actionKey, meta);
+                            final String actJs = act.optString("script_js", "").trim();
+                            if (!actJs.isEmpty()) {
+                                ACTION_HANDLERS.put(actionKey, params ->
+                                        GuestMiniScriptVm.executeWithParams(id, actJs, getLiveSettings(id), params, true));
+                            }
+                        }
+                    }
+                }
+
                 String scriptJs = script.optString("script_js", "").trim();
                 if (!scriptJs.isEmpty()) {
                     GuestMiniScriptVm.execute(id, scriptJs, settings, true);
                 }
 
                 String dexEntry = script.optString("dex_entry_class", "");
-                if (startup && !dexEntry.isEmpty()) {
-                    installScriptDex(hostContext, id, dexEntry, pkg, userId, settings);
+                if (!dexEntry.isEmpty()) {
+                    LoadedDexModule existingDex = LOADED_DEX_MODULES.get(id);
+                    if (existingDex == null) {
+                        installScriptDex(hostContext, id, dexEntry, pkg, userId, settings);
+                    } else {
+                        String newJson = settings == null ? "{}" : settings.toString();
+                        if (!newJson.equals(existingDex.lastSettingsJson)) {
+                            existingDex.lastSettingsJson = newJson;
+                            try {
+                                existingDex.module.onSettingsChanged(existingDex.context, settings);
+                            } catch (Throwable t) {
+                                Slog.e(TAG, "ScriptModule.onSettingsChanged failed [" + id + "]: " + t.getMessage(), t);
+                            }
+                        }
+                    }
                 }
 
                 report.put("status", "active");
@@ -377,14 +545,23 @@ public final class GuestScriptRuntime {
         ScriptSharedPrefsHook.replaceRules(nextPrefsRules);
         INTENT_GUARDS.clear();
         INTENT_GUARDS.addAll(nextIntentGuards);
-        GuestBridgePlugins.setScriptNetworkRules(nextNetworkRules);
-        ScriptSslHook.apply(sslTap, sslUnpin);
+        for (GuestBridgePlugins.NetworkRule nr : nextNetworkRules) {
+            GuestBridgePlugins.addScriptNetworkRule(nr);
+        }
+        StringBuilder extraLibsCsv = new StringBuilder();
+        for (String libName : sslExtraLibs) {
+            if (extraLibsCsv.length() > 0) extraLibsCsv.append(',');
+            extraLibsCsv.append(libName);
+        }
+        ScriptSslHook.apply(sslTap, sslUnpin, sslKeylog, sslCerts, extraLibsCsv.toString());
         sAppliedScripts = reportList;
 
         if (startup) {
             ScriptUiEngine.scheduleApplyAllWindows();
         }
-        flushStatus(true);
+        if (!startup || sHasConfiguredScripts) {
+            flushStatus(true);
+        }
     }
 
     private static GuestBridgePlugins.NetworkRule parseNetworkRule(String id, JSONObject cfg) {
@@ -452,7 +629,9 @@ public final class GuestScriptRuntime {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             throw new UnsupportedOperationException("Script DEX modules require Android 8.0+ (API 26+)");
         }
-        byte[] dexBytes = BridgeScriptStore.readDexBytes(hostContext, id);
+        byte[] dexBytes = useServerBridgeStorage()
+                ? BActivityManager.get().readBridgeScriptDex(id)
+                : BridgeScriptStore.readDexBytes(hostContext, id);
         if (dexBytes == null || !BridgeHookStore.isValidDexBytes(dexBytes)) {
             throw new IllegalStateException("Script DEX missing or invalid for " + id);
         }
@@ -463,7 +642,9 @@ public final class GuestScriptRuntime {
         if (instance instanceof ScriptModule) {
             ScriptContext ctx = new ScriptContext(
                     id, pkg, userId, sGuestProcess, hostContext, sPackageContext, sGuestClassLoader);
-            ((ScriptModule) instance).install(ctx);
+            ScriptModule mod = (ScriptModule) instance;
+            mod.install(ctx);
+            LOADED_DEX_MODULES.put(id, new LoadedDexModule(mod, ctx, settings));
         } else if (instance instanceof DynamicHookModule) {
             DynamicHookContext ctx = new DynamicHookContext(
                     id, pkg, userId, sGuestProcess, BlackBoxCore.getHostPkg(),
@@ -531,6 +712,151 @@ public final class GuestScriptRuntime {
         if (cb != null) ACTIVITY_RESUMED_CALLBACKS.add(cb);
     }
 
+    public static void setPluginMetric(String scriptId, String key, Object value) {
+        if (scriptId == null || key == null || key.isEmpty()) return;
+        java.util.LinkedHashMap<String, Object> map = LIVE_METRICS.computeIfAbsent(
+                scriptId, k -> new java.util.LinkedHashMap<>());
+        synchronized (map) {
+            if (value == null || value == JSONObject.NULL) map.remove(key);
+            else map.put(key, value);
+        }
+    }
+
+    public static Object getPluginMetric(String scriptId, String key) {
+        if (scriptId == null || key == null) return null;
+        java.util.LinkedHashMap<String, Object> map = LIVE_METRICS.get(scriptId);
+        if (map == null) return null;
+        synchronized (map) {
+            return map.get(key);
+        }
+    }
+
+    public static void clearPluginMetrics(String scriptId) {
+        if (scriptId == null) return;
+        java.util.LinkedHashMap<String, Object> map = LIVE_METRICS.get(scriptId);
+        if (map != null) {
+            synchronized (map) {
+                map.clear();
+            }
+        }
+    }
+
+    public static JSONObject snapshotMetrics(String scriptId) {
+        JSONObject out = new JSONObject();
+        java.util.LinkedHashMap<String, Object> map = LIVE_METRICS.get(scriptId);
+        if (map == null) return out;
+        synchronized (map) {
+            for (Map.Entry<String, Object> e : map.entrySet()) {
+                try { out.put(e.getKey(), e.getValue()); } catch (Throwable ignored) {}
+            }
+        }
+        return out;
+    }
+
+    public static void registerAction(String scriptId, String actionId, String label, String description,
+                                      ScriptContext.ActionHandler handler) {
+        if (scriptId == null || actionId == null || actionId.isEmpty() || handler == null) return;
+        String key = actionMapKey(scriptId, actionId);
+        try {
+            JSONObject existing = ACTION_DEFS.get(key);
+            JSONObject meta = existing != null ? new JSONObject(existing.toString()) : new JSONObject();
+            meta.put("plugin_id", scriptId)
+                    .put("action_id", actionId)
+                    .put("label", (label == null || label.isEmpty()) ? meta.optString("label", actionId) : label)
+                    .put("description", description == null ? "" : description)
+                    .put("source", "dex");
+            ACTION_DEFS.put(key, meta);
+            ACTION_HANDLERS.put(key, handler);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void registerJsAction(String scriptId, String actionId, String label, String description, Object fnObj) {
+        if (scriptId == null || actionId == null || actionId.isEmpty() || fnObj == null) return;
+        String key = actionMapKey(scriptId, actionId);
+        try {
+            JSONObject existing = ACTION_DEFS.get(key);
+            JSONObject meta = existing != null ? new JSONObject(existing.toString()) : new JSONObject();
+            meta.put("plugin_id", scriptId)
+                    .put("action_id", actionId)
+                    .put("label", (label == null || label.isEmpty()) ? meta.optString("label", actionId) : label)
+                    .put("description", description == null ? meta.optString("description", "") : description)
+                    .put("source", "js");
+            ACTION_DEFS.put(key, meta);
+            ACTION_HANDLERS.put(key, params -> GuestMiniScriptVm.invokeActionCallback(fnObj, params));
+        } catch (Throwable ignored) {}
+    }
+
+    public static JSONObject listPluginActions(JSONObject args) throws Exception {
+        String filterPlugin = args == null ? "" : args.optString("plugin_id", "").trim();
+        JSONArray actions = new JSONArray();
+        List<String> keys = new ArrayList<>(ACTION_DEFS.keySet());
+        Collections.sort(keys);
+        for (String key : keys) {
+            JSONObject def = ACTION_DEFS.get(key);
+            if (def == null) continue;
+            String pid = def.optString("plugin_id");
+            if (!filterPlugin.isEmpty() && !filterPlugin.equals(pid)) continue;
+            JSONObject item = new JSONObject(def.toString());
+            item.put("executable", ACTION_HANDLERS.containsKey(key));
+            actions.put(item);
+        }
+        JSONObject metricsAll = new JSONObject();
+        for (String sid : LIVE_METRICS.keySet()) {
+            if (!filterPlugin.isEmpty() && !filterPlugin.equals(sid)) continue;
+            metricsAll.put(sid, snapshotMetrics(sid));
+        }
+        return new JSONObject()
+                .put("package_name", sGuestPackage)
+                .put("user_id", sGuestUserId)
+                .put("pid", Process.myPid())
+                .put("actions", actions)
+                .put("metrics", metricsAll);
+    }
+
+    public static JSONObject invokePluginAction(JSONObject args) throws Exception {
+        if (args == null) throw new IllegalArgumentException("Missing args");
+        String pluginId = args.optString("plugin_id", args.optString("id", "")).trim();
+        String actionId = args.optString("action_id", args.optString("action", "")).trim();
+        if (pluginId.isEmpty() || actionId.isEmpty()) {
+            throw new IllegalArgumentException("plugin_id and action_id are required");
+        }
+        JSONObject params = args.optJSONObject("params");
+        if (params == null) params = new JSONObject();
+        String key = actionMapKey(pluginId, actionId);
+        ScriptContext.ActionHandler handler = ACTION_HANDLERS.get(key);
+        if (handler == null) {
+            throw new IllegalArgumentException("action_not_found: " + key);
+        }
+        recordHit(pluginId);
+        Object result = handler.onAction(params);
+        JSONObject evData = new JSONObject()
+                .put("action_id", actionId)
+                .put("params", params);
+        recordEvent(pluginId, "action_invoked", actionId, evData);
+
+        JSONObject out = new JSONObject()
+                .put("ok", true)
+                .put("plugin_id", pluginId)
+                .put("action_id", actionId)
+                .put("metrics", snapshotMetrics(pluginId));
+        if (result instanceof JSONObject) {
+            JSONObject rObj = (JSONObject) result;
+            if (rObj.has("logs") && rObj.has("ok") && rObj.length() <= 3) {
+                out.put("logs", rObj.optJSONArray("logs"));
+                if (rObj.has("result")) out.put("result", rObj.opt("result"));
+            } else {
+                out.put("result", rObj);
+            }
+        } else if (result != null) {
+            out.put("result", result);
+        }
+        return out;
+    }
+
+    private static String actionMapKey(String pluginId, String actionId) {
+        return pluginId + ":" + actionId;
+    }
+
     public static void recordHit(String scriptId) {
         if (scriptId == null || scriptId.isEmpty()) return;
         HIT_COUNTS.computeIfAbsent(scriptId, k -> new AtomicLong(0)).incrementAndGet();
@@ -546,22 +872,37 @@ public final class GuestScriptRuntime {
     }
 
     static void recordEvent(String scriptId, String type, String detail) {
+        recordEvent(scriptId, type, detail, null);
+    }
+
+    static void recordEvent(String scriptId, String type, String detail, JSONObject data) {
         synchronized (STATUS_LOCK) {
             while (RECENT_EVENTS.size() >= MAX_EVENTS) {
                 RECENT_EVENTS.removeFirst();
             }
             try {
-                RECENT_EVENTS.addLast(new JSONObject()
+                JSONObject ev = new JSONObject()
                         .put("ts", System.currentTimeMillis())
+                        .put("tsNs", System.nanoTime())
                         .put("id", scriptId)
                         .put("type", type)
-                        .put("detail", detail == null ? "" : (detail.length() > 300 ? detail.substring(0, 300) : detail)));
+                        .put("detail", detail == null ? "" : (detail.length() > 300 ? detail.substring(0, 300) : detail));
+                if (data != null) ev.put("data", data);
+                RECENT_EVENTS.addLast(ev);
             } catch (Throwable ignored) {}
         }
+        top.niunaijun.blackbox.bridge.runs.RunArmConfig.appendScriptEvent(
+                sGuestPackage, sGuestUserId, scriptId, type, detail, data);
         if (GuestScriptTrace.isTracing()) {
             GuestScriptTrace.record(type, scriptId, detail);
         }
         flushStatus(false);
+    }
+
+    static void recordStreamEvent(String scriptId, String streamName, String eventType, JSONObject data) {
+        recordHit(scriptId);
+        top.niunaijun.blackbox.bridge.runs.RunArmConfig.appendPluginStreamEvent(
+                sGuestPackage, sGuestUserId, scriptId, streamName, eventType, data);
     }
 
     public static JSONObject buildStatusJson() {
@@ -569,13 +910,21 @@ public final class GuestScriptRuntime {
         String pkg = !sGuestPackage.isEmpty() ? sGuestPackage : BActivityThread.getAppPackageName();
         boolean restartRequired = false;
         if (hostCtx != null && pkg != null && !pkg.isEmpty()) {
-            Set<String> currentSig = BridgeScriptStore.collectStartupSignature(hostCtx, pkg);
+            Set<String> currentSig = BridgeScriptStore.collectStartupSignatureFromArray(
+                    fetchScriptsForPackage(hostCtx, pkg));
             restartRequired = !currentSig.equals(sStartupSignature);
         }
         JSONObject hits = new JSONObject();
         for (Map.Entry<String, AtomicLong> e : HIT_COUNTS.entrySet()) {
             try {
                 hits.put(e.getKey(), e.getValue().get());
+            } catch (Throwable ignored) {}
+        }
+        JSONObject metricsAll = new JSONObject();
+        for (String sid : LIVE_METRICS.keySet()) {
+            try {
+                JSONObject m = snapshotMetrics(sid);
+                if (m.length() > 0) metricsAll.put(sid, m);
             } catch (Throwable ignored) {}
         }
         JSONArray events = new JSONArray();
@@ -594,6 +943,8 @@ public final class GuestScriptRuntime {
                     .put("java_hook_count", GuestJavaHookBridge.activeHookCount())
                     .put("applied_scripts", sAppliedScripts)
                     .put("hit_counts", hits)
+                    .put("live_metrics", metricsAll)
+                    .put("panel_actions", listPluginActions(null).optJSONArray("actions"))
                     .put("recent_events", events);
             String nativeStatus = NativeCore.scriptNativeHookStatus();
             if (nativeStatus != null && !nativeStatus.isEmpty()) {
@@ -747,6 +1098,11 @@ public final class GuestScriptRuntime {
         long now = System.currentTimeMillis();
         if (!force && now - sLastFlushMs < 400) return;
         sLastFlushMs = now;
-        BridgeScriptStore.writeRuntimeStatus(ctx, sGuestPackage, sGuestUserId, buildStatusJson());
+        JSONObject status = buildStatusJson();
+        if (useServerBridgeStorage()) {
+            BActivityManager.get().writeBridgeScriptStatus(sGuestPackage, sGuestUserId, status.toString());
+        } else {
+            BridgeScriptStore.writeRuntimeStatus(ctx, sGuestPackage, sGuestUserId, status);
+        }
     }
 }

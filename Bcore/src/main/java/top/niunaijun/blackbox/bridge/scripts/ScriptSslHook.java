@@ -28,8 +28,12 @@ public final class ScriptSslHook {
     private ScriptSslHook() {}
 
     public static void apply(boolean tap, boolean unpin) {
+        apply(tap, unpin, tap, tap, "");
+    }
+
+    public static void apply(boolean tap, boolean unpin, boolean keylog, boolean certs, String extraLibrariesCsv) {
         try {
-            NativeCore.configureNativeSsl(tap, unpin);
+            NativeCore.configureNativeSslEx(tap, unpin, keylog, certs, extraLibrariesCsv == null ? "" : extraLibrariesCsv);
         } catch (Throwable ignored) {}
 
         if (unpin && !sJavaUnpinned) {

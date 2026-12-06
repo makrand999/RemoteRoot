@@ -48,7 +48,15 @@ public class PackageManagerCompat {
         if (p != null) {
             PackageInfo packageInfo = null;
             try {
-                packageInfo = generatePackageInfo(p, flags, 0, 0, state, userId);
+                long installTs = 0L;
+                if (p.applicationInfo != null && p.applicationInfo.sourceDir != null) {
+                    long mod = new java.io.File(p.applicationInfo.sourceDir).lastModified();
+                    if (mod > 0L) installTs = mod;
+                }
+                if (installTs <= 0L) {
+                    installTs = System.currentTimeMillis() - 86400_000L;
+                }
+                packageInfo = generatePackageInfo(p, flags, installTs, installTs, state, userId);
             } catch (Throwable ignored) {
             }
             return packageInfo;
@@ -78,7 +86,9 @@ public class PackageManagerCompat {
         }
 
         if ((flags & PackageManager.GET_GIDS) != 0) {
-            pi.gids = new int[]{};
+            boolean hasInet = p.requestedPermissions != null
+                    && p.requestedPermissions.contains("android.permission.INTERNET");
+            pi.gids = hasInet ? new int[]{3003} : new int[]{};
         }
         if ((flags & PackageManager.GET_CONFIGURATIONS) != 0) {
             int N = p.configPreferences != null ? p.configPreferences.size() : 0;

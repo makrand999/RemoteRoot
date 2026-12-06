@@ -30,6 +30,7 @@ class ScriptDetailSheet : BottomSheetDialogFragment() {
         fun onSaveScriptSettings(id: String, settings: JSONObject)
         fun onExportScript(id: String, callback: (String?) -> Unit)
         fun onDeleteScript(id: String)
+        fun onInvokePluginAction(pluginId: String, actionId: String, packageName: String, callback: (JSONObject?) -> Unit)
     }
 
     private var binding: DialogScriptDetailBinding? = null
@@ -84,6 +85,7 @@ class ScriptDetailSheet : BottomSheetDialogFragment() {
         b.detailStatus.isVisible = liveStatusText.isNotEmpty()
         b.detailClose.setOnClickListener { dismiss() }
 
+        renderActions(b, id, pkg)
         renderOptions(b)
 
         b.saveOptionsBtn.setOnClickListener {
@@ -117,6 +119,48 @@ class ScriptDetailSheet : BottomSheetDialogFragment() {
                     dismiss()
                 }
                 .show()
+        }
+    }
+
+    private fun renderActions(b: DialogScriptDetailBinding, pluginId: String, pkg: String) {
+        b.actionsContainer.removeAllViews()
+        val panel = script.optJSONObject("panel")
+        val actions = panel?.optJSONArray("actions") ?: JSONArray()
+        if (actions.length() == 0) {
+            b.actionsHeader.isVisible = false
+            return
+        }
+        b.actionsHeader.isVisible = true
+        val ctx = requireContext()
+        val marginPx = (6 * resources.displayMetrics.density).toInt()
+        for (i in 0 until actions.length()) {
+            val act = actions.optJSONObject(i) ?: continue
+            val aid = act.optString("id")
+            val label = act.optString("label", aid)
+            val btn = com.google.android.material.button.MaterialButton(
+                ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = label
+                isAllCaps = false
+                layoutParams = ViewGroup.MarginLayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = marginPx }
+                setOnClickListener {
+                    (activity as? Host)?.onInvokePluginAction(pluginId, aid, if (pkg == "*") "" else pkg) { res ->
+                        if (res == null || res.has("error")) {
+                            Toast.makeText(
+                                requireContext(),
+                                res?.optString("error", "Launch app first to invoke actions") ?: "Invoke failed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            val resultText = if (res.has("result")) res.opt("result").toString() else "OK"
+                            Toast.makeText(requireContext(), "$label: $resultText", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            b.actionsContainer.addView(btn)
         }
     }
 

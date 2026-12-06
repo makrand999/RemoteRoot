@@ -21,6 +21,25 @@ public final class GuestNativeCallbackBridge {
         void call(NativeCallContext ctx) throws Throwable;
     }
 
+    public interface LibraryLoadListener {
+        void onLibraryLoaded(String path) throws Throwable;
+    }
+
+    private static final class LibraryEntry {
+        final String scriptId;
+        final String filter;
+        final LibraryLoadListener listener;
+
+        LibraryEntry(String scriptId, String filter, LibraryLoadListener listener) {
+            this.scriptId = scriptId == null ? "" : scriptId;
+            this.filter = filter == null ? "" : filter;
+            this.listener = listener;
+        }
+    }
+
+    private static final java.util.concurrent.CopyOnWriteArrayList<LibraryEntry> LIB_LISTENERS =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
     public static final class NativeCallContext {
         public final String hookId;
         private final long[] ioArgs;
@@ -127,6 +146,49 @@ public final class GuestNativeCallbackBridge {
 
     public static void clearAll() {
         CALLBACKS.clear();
+        LIB_LISTENERS.clear();
+        try {
+            NativeCore.setDlopenListenersActive(false);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void registerLibraryListener(String scriptId, String filter, LibraryLoadListener listener) {
+        if (listener == null) return;
+        LIB_LISTENERS.add(new LibraryEntry(scriptId, filter, listener));
+        try {
+            NativeCore.setDlopenListenersActive(true);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void clearScriptLibraryListeners(String scriptId) {
+        if (scriptId == null) {
+            LIB_LISTENERS.clear();
+        } else {
+            for (LibraryEntry e : LIB_LISTENERS) {
+                if (scriptId.equals(e.scriptId)) {
+                    LIB_LISTENERS.remove(e);
+                }
+            }
+        }
+        try {
+            NativeCore.setDlopenListenersActive(!LIB_LISTENERS.isEmpty());
+        } catch (Throwable ignored) {}
+    }
+
+    @Keep
+    public static void onLibraryLoaded(String path) {
+        if (path == null || path.isEmpty() || LIB_LISTENERS.isEmpty()) return;
+        for (LibraryEntry entry : LIB_LISTENERS) {
+            if (!entry.filter.isEmpty() && !"*".equals(entry.filter) && !path.contains(entry.filter)) {
+                continue;
+            }
+            GuestScriptRuntime.recordHit(entry.scriptId);
+            try {
+                entry.listener.onLibraryLoaded(path);
+            } catch (Throwable t) {
+                Slog.e(TAG, "onLibraryLoaded error [" + entry.scriptId + "]: " + t.getMessage(), t);
+            }
+        }
     }
 
     @Keep

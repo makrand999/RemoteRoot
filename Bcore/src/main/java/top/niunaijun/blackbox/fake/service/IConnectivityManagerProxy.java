@@ -15,6 +15,8 @@ import java.util.List;
 
 import black.android.net.BRIConnectivityManagerStub;
 import black.android.os.BRServiceManager;
+import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.app.BActivityThread;
 import top.niunaijun.blackbox.fake.hook.BinderInvocationStub;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
 import top.niunaijun.blackbox.fake.hook.ProxyMethod;
@@ -45,15 +47,17 @@ public class IConnectivityManagerProxy extends BinderInvocationStub {
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        String name = method.getName();
         if (top.niunaijun.blackbox.bridge.GuestBridgePlugins.isNetworkOffline()) {
-            String name = method.getName();
             switch (name) {
                 case "getActiveNetworkInfo":
                 case "getActiveNetwork":
                 case "getNetworkCapabilities":
                 case "getLinkProperties":
                 case "getNetworkInfo":
+                case "getNetworkInfoForUid":
                 case "getActiveNetworkInfoForUid":
+                case "getActiveNetworkForUid":
                 case "getNetworkForType":
                     return null;
                 case "getAllNetworkInfo":
@@ -64,6 +68,21 @@ public class IConnectivityManagerProxy extends BinderInvocationStub {
                 case "isActiveNetworkMetered":
                 case "isPrivateDnsActive":
                     return false;
+            }
+        }
+        if (args != null && name.contains("Uid")) {
+            int bUid = BActivityThread.getBUid();
+            int bAppId = BActivityThread.getBAppId();
+            int hostUid = BlackBoxCore.getHostUid();
+            if (hostUid > 0) {
+                for (int i = 0; i < args.length; i++) {
+                    if (args[i] instanceof Integer) {
+                        int uid = (Integer) args[i];
+                        if (uid == bUid || (bAppId > 0 && uid == bAppId)) {
+                            args[i] = hostUid;
+                        }
+                    }
+                }
             }
         }
         return super.invoke(proxy, method, args);

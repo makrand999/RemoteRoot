@@ -18,6 +18,7 @@ import java.lang.reflect.Field;
 import black.android.app.BRActivity;
 import black.android.app.BRActivityThread;
 import top.niunaijun.blackbox.BlackBoxCore;
+import top.niunaijun.blackbox.core.NativeCore;
 import top.niunaijun.blackbox.entity.AppConfig;
 import top.niunaijun.blackbox.bridge.GuestBridgeUi;
 import top.niunaijun.blackbox.app.BActivityThread;
@@ -59,6 +60,10 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
             if (mInstrumentation == this || checkInstrumentation(mInstrumentation))
                 return;
             mBaseInstrumentation = (Instrumentation) mInstrumentation;
+            String baseName = (mBaseInstrumentation != null)
+                    ? mBaseInstrumentation.getClass().getName()
+                    : "android.app.Instrumentation";
+            NativeCore.safeRegisterStealthClassAlias(this.getClass(), baseName, false);
             BRActivityThread.get(BlackBoxCore.mainThread())._set_mInstrumentation(this);
         } catch (Exception e) {
             e.printStackTrace();

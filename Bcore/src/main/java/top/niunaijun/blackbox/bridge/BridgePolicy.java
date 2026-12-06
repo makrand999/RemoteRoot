@@ -44,9 +44,15 @@ public final class BridgePolicy {
             "memory_maps", "memory_scan", "memory_read_bytes", "memory_write_bytes",
             "memory_pointer_chain", "memory_freeze", "native_patch",
             "get_native_trace", "get_ssl_logs", "trace_start", "trace_stop", "trace_read", "eval_script",
+            "traffic_configure", "traffic_read", "traffic_clear", "traffic_export_har",
             "gms_status", "install_gms_apk", "uninstall_gms",
             "list_installed_apps", "attach_app", "list_host_apps", "clone_host_app", "send_broadcast",
-            "memory_list", "memory_dump", "memory_read", "memory_write"
+            "memory_list", "memory_dump", "memory_read", "memory_write",
+            "runs_probes", "runs_start", "runs_status", "runs_stop", "runs_list",
+            "runs_get", "runs_query", "runs_traffic", "runs_timeline", "runs_maps", "runs_export_html", "runs_export_zip", "runs_delete",
+            "runs_preset_get", "runs_preset_set",
+            "hooks_inspect", "hooks_set_builtin",
+            "plugins_install", "plugins_install_preset", "plugins_actions", "plugins_invoke", "plugins_export_zip"
     };
 
     private static final java.util.Set<String> READ_COMMANDS = new java.util.HashSet<>(java.util.Arrays.asList(
@@ -60,7 +66,9 @@ public final class BridgePolicy {
             "inspect_guest_ui", "inspect_guest_classes", "inspect_guest_libs", "inspect_guest_prefs",
             "inspect_guest_instances", "inspect_guest_databases",
             "memory_maps", "memory_scan", "memory_read_bytes", "memory_pointer_chain",
-            "get_native_trace", "get_ssl_logs", "trace_read"
+            "get_native_trace", "get_ssl_logs", "trace_read", "traffic_read", "traffic_export_har",
+            "runs_probes", "runs_status", "runs_list", "runs_get", "runs_query", "runs_traffic", "runs_timeline", "runs_maps", "runs_export_html", "runs_preset_get",
+            "hooks_inspect", "plugins_actions", "plugins_export_zip"
     ));
 
     private BridgePolicy() {}

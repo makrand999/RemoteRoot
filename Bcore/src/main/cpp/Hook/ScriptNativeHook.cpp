@@ -1,9 +1,12 @@
 #include "ScriptNativeHook.h"
 #include "Log.h"
+#include "PltHook.h"
+#include "Utils/SafeThreadState.h"
 #include "Dobby/dobby.h"
 #include "xdl.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -17,9 +20,12 @@
 #include <elf.h>
 #include <link.h>
 #include <mutex>
+#include <netinet/in.h>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
+#include <unordered_set>
 #include <unwind.h>
 #include <utility>
 #include <vector>
@@ -31,7 +37,11 @@ constexpr size_t kMaxSlots = 64;
 constexpr size_t kMaxProbes = 32;
 constexpr size_t kMaxFreezeSlots = 32;
 constexpr size_t kMaxTraceEvents = 128;
-constexpr size_t kMaxSslEvents = 128;
+constexpr size_t kMaxSslEvents = 512;
+constexpr size_t kMaxSslPayloadBytes = 8192;
+constexpr size_t kMaxKeylogLines = 512;
+constexpr size_t kMaxSslCerts = 128;
+constexpr size_t kMaxSslLibSlots = 8;
 
 struct MapRange {
     uintptr_t start = 0;
@@ -59,8 +69,39 @@ struct SslEvent {
     uint64_t seq = 0;
     int64_t tsMs = 0;
     std::string dir;
+    std::string connId;
+    std::string local;
+    std::string peer;
+    std::string host;
     int bytes = 0;
+    std::string payloadB64;
     std::string preview;
+};
+
+struct SslCertEvent {
+    uint64_t seq = 0;
+    int64_t tsMs = 0;
+    std::string connId;
+    std::string peer;
+    std::string host;
+    std::string derB64;
+};
+
+struct SslLibSlot {
+    bool used = false;
+    std::string libPath;
+    int (*origRead)(void *ssl, void *buf, int num) = nullptr;
+    int (*origWrite)(void *ssl, const void *buf, int num) = nullptr;
+    void *(*origCtxNew)(const void *method) = nullptr;
+    void (*origCtxCustomVerify)(void *ctx, int mode, void *cb) = nullptr;
+    void (*origSetCustomVerify)(void *ssl, int mode, void *cb) = nullptr;
+    long (*origGetVerifyResult)(const void *ssl) = nullptr;
+    int (*sslGetFd)(const void *ssl) = nullptr;
+    const char *(*sslGetServername)(const void *ssl, int type) = nullptr;
+    void (*sslCtxSetKeylogCallback)(void *ctx, void (*cb)(const void *ssl, const char *line)) = nullptr;
+    void *(*sslGetPeerCert)(const void *ssl) = nullptr;
+    int (*i2dX509)(void *x, unsigned char **out) = nullptr;
+    void (*x509Free)(void *x) = nullptr;
 };
 
 struct Slot {
@@ -124,23 +165,25 @@ JavaVM *g_jvm = nullptr;
 jclass g_cb_cls = nullptr;
 jmethodID g_cb_enter_mid = nullptr;
 jmethodID g_cb_leave_mid = nullptr;
-thread_local bool t_in_js_native_cb = false;
 std::array<Slot, kMaxSlots> g_slots;
 std::array<ProbeSlot, kMaxProbes> g_probes;
 std::vector<CodePatchBackup> g_patches;
 std::deque<TraceEvent> g_trace;
 std::deque<SslEvent> g_ssl_trace;
+std::deque<std::string> g_keylog_lines;
+std::unordered_set<std::string> g_keylog_seen;
+std::deque<SslCertEvent> g_ssl_certs;
+std::unordered_set<uintptr_t> g_cert_seen_ssl;
 uint64_t g_trace_seq = 0;
 uint64_t g_ssl_seq = 0;
+uint64_t g_cert_seq = 0;
 
 bool g_ssl_tap = false;
 bool g_ssl_unpin = false;
-bool g_ssl_hooks_installed = false;
-int (*g_orig_ssl_read)(void *ssl, void *buf, int num) = nullptr;
-int (*g_orig_ssl_write)(void *ssl, const void *buf, int num) = nullptr;
-void (*g_orig_ssl_ctx_custom_verify)(void *ctx, int mode, void *cb) = nullptr;
-void (*g_orig_ssl_set_custom_verify)(void *ssl, int mode, void *cb) = nullptr;
-long (*g_orig_ssl_get_verify_result)(const void *ssl) = nullptr;
+bool g_ssl_keylog = false;
+bool g_ssl_certs_enabled = false;
+std::vector<std::string> g_ssl_extra_libs;
+std::array<SslLibSlot, kMaxSslLibSlots> g_ssl_libs;
 
 using GenericFn = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 
@@ -323,16 +366,130 @@ void pushTraceEvent(TraceEvent ev) {
     g_trace.push_back(std::move(ev));
 }
 
-void pushSslEvent(const char *dir, const void *buf, int len) {
+std::string base64Encode(const uint8_t *data, size_t len) {
+    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (!data || len == 0) return "";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) v |= static_cast<uint32_t>(data[i + 1]) << 8;
+        if (i + 2 < len) v |= static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kB64[(v >> 18) & 0x3f]);
+        out.push_back(kB64[(v >> 12) & 0x3f]);
+        out.push_back((i + 1 < len) ? kB64[(v >> 6) & 0x3f] : '=');
+        out.push_back((i + 2 < len) ? kB64[v & 0x3f] : '=');
+    }
+    return out;
+}
+
+std::string formatSockAddr(const struct sockaddr_storage &ss) {
+    char ipBuf[INET6_ADDRSTRLEN] = {0};
+    if (ss.ss_family == AF_INET) {
+        const auto *in = reinterpret_cast<const struct sockaddr_in *>(&ss);
+        if (!inet_ntop(AF_INET, &in->sin_addr, ipBuf, sizeof(ipBuf))) return "";
+        return std::string(ipBuf) + ":" + std::to_string(ntohs(in->sin_port));
+    }
+    if (ss.ss_family == AF_INET6) {
+        const auto *in6 = reinterpret_cast<const struct sockaddr_in6 *>(&ss);
+        if (!inet_ntop(AF_INET6, &in6->sin6_addr, ipBuf, sizeof(ipBuf))) return "";
+        std::string ip(ipBuf);
+        if (ip.rfind("::ffff:", 0) == 0) {
+            return ip.substr(7) + ":" + std::to_string(ntohs(in6->sin6_port));
+        }
+        return "[" + ip + "]:" + std::to_string(ntohs(in6->sin6_port));
+    }
+    return "";
+}
+
+void resolveSslEndpoints(const SslLibSlot &slot, void *ssl, std::string &localOut, std::string &peerOut, std::string &hostOut) {
+    if (ssl && slot.sslGetFd) {
+        int fd = slot.sslGetFd(ssl);
+        if (fd >= 0) {
+            struct sockaddr_storage ss{};
+            socklen_t len = sizeof(ss);
+            if (getsockname(fd, reinterpret_cast<struct sockaddr *>(&ss), &len) == 0) {
+                localOut = formatSockAddr(ss);
+            }
+            len = sizeof(ss);
+            if (getpeername(fd, reinterpret_cast<struct sockaddr *>(&ss), &len) == 0) {
+                peerOut = formatSockAddr(ss);
+            }
+        }
+    }
+    if (ssl && slot.sslGetServername) {
+        const char *sni = slot.sslGetServername(ssl, 0 /* TLSEXT_NAMETYPE_host_name */);
+        if (sni && sni[0]) hostOut = sni;
+    }
+}
+
+void nativeKeylogCallback(const void *, const char *line) {
+    if (!g_ssl_keylog || !line || !line[0]) return;
+    std::string entry(line);
+    while (!entry.empty() && (entry.back() == '\r' || entry.back() == '\n')) entry.pop_back();
+    if (entry.empty()) return;
+    std::lock_guard<std::mutex> lock(g_ssl_mutex);
+    if (!g_keylog_seen.insert(entry).second) return;
+    if (g_keylog_lines.size() >= kMaxKeylogLines) {
+        g_keylog_seen.erase(g_keylog_lines.front());
+        g_keylog_lines.pop_front();
+    }
+    g_keylog_lines.push_back(std::move(entry));
+}
+
+void maybeCapturePeerCert(const SslLibSlot &slot, void *ssl, const std::string &connId,
+                          const std::string &peer, const std::string &host) {
+    if (!g_ssl_certs_enabled || !ssl || !slot.sslGetPeerCert || !slot.i2dX509) return;
+    uintptr_t key = reinterpret_cast<uintptr_t>(ssl);
+    {
+        std::lock_guard<std::mutex> lock(g_ssl_mutex);
+        if (g_cert_seen_ssl.count(key)) return;
+    }
+    void *cert = slot.sslGetPeerCert(ssl);
+    if (!cert) return;
+    unsigned char *der = nullptr;
+    int derLen = slot.i2dX509(cert, &der);
+    if (slot.x509Free) slot.x509Free(cert);
+    if (derLen <= 0 || !der) return;
+    std::string derB64 = base64Encode(der, static_cast<size_t>(derLen));
+    free(der);
+    std::lock_guard<std::mutex> lock(g_ssl_mutex);
+    if (g_cert_seen_ssl.size() >= 1024) g_cert_seen_ssl.clear();
+    g_cert_seen_ssl.insert(key);
+    SslCertEvent cev;
+    cev.seq = ++g_cert_seq;
+    cev.tsMs = nowMs();
+    cev.connId = connId;
+    cev.peer = peer;
+    cev.host = host;
+    cev.derB64 = std::move(derB64);
+    if (g_ssl_certs.size() >= kMaxSslCerts) g_ssl_certs.pop_front();
+    g_ssl_certs.push_back(std::move(cev));
+}
+
+void pushSslEvent(const SslLibSlot &slot, void *ssl, const char *dir, const void *buf, int len) {
     if (!buf || len <= 0) return;
+    char connBuf[32];
+    snprintf(connBuf, sizeof(connBuf), "0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ssl)));
+    std::string connId(connBuf);
+    std::string local, peer, host;
+    resolveSslEndpoints(slot, ssl, local, peer, host);
+    maybeCapturePeerCert(slot, ssl, connId, peer, host);
+
     std::lock_guard<std::mutex> lock(g_ssl_mutex);
     SslEvent ev;
     ev.seq = ++g_ssl_seq;
     ev.tsMs = nowMs();
     ev.dir = dir;
+    ev.connId = std::move(connId);
+    ev.local = std::move(local);
+    ev.peer = std::move(peer);
+    ev.host = std::move(host);
     ev.bytes = len;
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    size_t b64Len = std::min(static_cast<size_t>(len), kMaxSslPayloadBytes);
+    ev.payloadB64 = base64Encode(p, b64Len);
     int previewLen = std::min(len, 1024);
-    const unsigned char *p = static_cast<const unsigned char *>(buf);
     ev.preview.reserve(static_cast<size_t>(previewLen));
     for (int i = 0; i < previewLen; ++i) {
         unsigned char c = p[i];
@@ -369,7 +526,9 @@ uintptr_t trampoline(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uin
     uint64_t hit = slot.hits.fetch_add(1, std::memory_order_relaxed) + 1;
 
     uintptr_t res = 0;
-    if (slot.action == ACTION_JS_CALLBACK && !t_in_js_native_cb && g_jvm != nullptr) {
+    SafeThreadSlot *tSlotCheck = SafeThreadState::findCurrent();
+    bool inJsCb = (tSlotCheck != nullptr && tSlotCheck->flags.inJsNativeCb != 0);
+    if (slot.action == ACTION_JS_CALLBACK && !inJsCb && g_jvm != nullptr) {
         JNIEnv *env = nullptr;
         bool needDetach = false;
         jint envRes = g_jvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
@@ -381,7 +540,9 @@ uintptr_t trampoline(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uin
             }
         }
         if (env != nullptr && ensureCallbackBridge(env)) {
-            t_in_js_native_cb = true;
+            SafeThreadState::ScopedSlot slotGuard;
+            SafeThreadSlot *tSlot = slotGuard.get();
+            if (tSlot) tSlot->flags.inJsNativeCb = 1;
             jstring idStr = env->NewStringUTF(slot.id.c_str());
             jlongArray ioArgs = env->NewLongArray(8);
             jlong buf[8] = {
@@ -426,7 +587,7 @@ uintptr_t trampoline(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uin
             }
             if (ioArgs) env->DeleteLocalRef(ioArgs);
             if (idStr) env->DeleteLocalRef(idStr);
-            t_in_js_native_cb = false;
+            if (tSlot) tSlot->flags.inJsNativeCb = 0;
             if (needDetach) g_jvm->DetachCurrentThread();
             return res;
         }
@@ -519,43 +680,92 @@ std::array<DBICallTy, sizeof...(Is)> makeProbes(std::index_sequence<Is...>) {
 const std::array<void *, kMaxSlots> kTrampolines = makeTrampolines(std::make_index_sequence<kMaxSlots>{});
 const std::array<DBICallTy, kMaxProbes> kProbeFns = makeProbes(std::make_index_sequence<kMaxProbes>{});
 
-int hookSslRead(void *ssl, void *buf, int num) {
-    int n = g_orig_ssl_read ? g_orig_ssl_read(ssl, buf, num) : -1;
-    if (g_ssl_tap && n > 0) {
-        pushSslEvent("read", buf, n);
-    }
-    return n;
-}
-
-int hookSslWrite(void *ssl, const void *buf, int num) {
-    if (g_ssl_tap && num > 0) {
-        pushSslEvent("write", buf, num);
-    }
-    return g_orig_ssl_write ? g_orig_ssl_write(ssl, buf, num) : -1;
-}
-
 int alwaysVerifyOk(void *, void *) {
     return 0; // ssl_verify_ok
 }
 
-void hookSslCtxCustomVerify(void *ctx, int mode, void *cb) {
-    if (g_orig_ssl_ctx_custom_verify) {
-        g_orig_ssl_ctx_custom_verify(ctx, g_ssl_unpin ? 0 : mode,
-                                     g_ssl_unpin ? reinterpret_cast<void *>(&alwaysVerifyOk) : cb);
+template <size_t I>
+int hookSslReadSlot(void *ssl, void *buf, int num) {
+    auto &slot = g_ssl_libs[I];
+    int n = slot.origRead ? slot.origRead(ssl, buf, num) : -1;
+    if ((g_ssl_tap || g_ssl_certs_enabled) && n > 0) {
+        if (g_ssl_tap) {
+            pushSslEvent(slot, ssl, "read", buf, n);
+        } else {
+            char connBuf[32];
+            snprintf(connBuf, sizeof(connBuf), "0x%llx",
+                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ssl)));
+            std::string local, peer, host;
+            resolveSslEndpoints(slot, ssl, local, peer, host);
+            maybeCapturePeerCert(slot, ssl, connBuf, peer, host);
+        }
+    }
+    return n;
+}
+
+template <size_t I>
+int hookSslWriteSlot(void *ssl, const void *buf, int num) {
+    auto &slot = g_ssl_libs[I];
+    if (g_ssl_tap && num > 0) {
+        pushSslEvent(slot, ssl, "write", buf, num);
+    }
+    return slot.origWrite ? slot.origWrite(ssl, buf, num) : -1;
+}
+
+template <size_t I>
+void *hookSslCtxNewSlot(const void *method) {
+    auto &slot = g_ssl_libs[I];
+    void *ctx = slot.origCtxNew ? slot.origCtxNew(method) : nullptr;
+    if (ctx && g_ssl_keylog && slot.sslCtxSetKeylogCallback) {
+        slot.sslCtxSetKeylogCallback(ctx, &nativeKeylogCallback);
+    }
+    return ctx;
+}
+
+template <size_t I>
+void hookSslCtxCustomVerifySlot(void *ctx, int mode, void *cb) {
+    auto &slot = g_ssl_libs[I];
+    if (slot.origCtxCustomVerify) {
+        slot.origCtxCustomVerify(ctx, g_ssl_unpin ? 0 : mode,
+                                 g_ssl_unpin ? reinterpret_cast<void *>(&alwaysVerifyOk) : cb);
     }
 }
 
-void hookSslSetCustomVerify(void *ssl, int mode, void *cb) {
-    if (g_orig_ssl_set_custom_verify) {
-        g_orig_ssl_set_custom_verify(ssl, g_ssl_unpin ? 0 : mode,
-                                     g_ssl_unpin ? reinterpret_cast<void *>(&alwaysVerifyOk) : cb);
+template <size_t I>
+void hookSslSetCustomVerifySlot(void *ssl, int mode, void *cb) {
+    auto &slot = g_ssl_libs[I];
+    if (slot.origSetCustomVerify) {
+        slot.origSetCustomVerify(ssl, g_ssl_unpin ? 0 : mode,
+                                 g_ssl_unpin ? reinterpret_cast<void *>(&alwaysVerifyOk) : cb);
     }
 }
 
-long hookSslGetVerifyResult(const void *ssl) {
+template <size_t I>
+long hookSslGetVerifyResultSlot(const void *ssl) {
+    auto &slot = g_ssl_libs[I];
     if (g_ssl_unpin) return 0; // X509_V_OK
-    return g_orig_ssl_get_verify_result ? g_orig_ssl_get_verify_result(ssl) : 0;
+    return slot.origGetVerifyResult ? slot.origGetVerifyResult(ssl) : 0;
 }
+
+struct SslTrampolineTable {
+    int (*readFn)(void *, void *, int);
+    int (*writeFn)(void *, const void *, int);
+    void *(*ctxNewFn)(const void *);
+    void (*ctxVerifyFn)(void *, int, void *);
+    void (*setVerifyFn)(void *, int, void *);
+    long (*getVerifyFn)(const void *);
+};
+
+template <size_t... Is>
+constexpr std::array<SslTrampolineTable, sizeof...(Is)> makeSslTables(std::index_sequence<Is...>) {
+    return {{SslTrampolineTable{
+            &hookSslReadSlot<Is>, &hookSslWriteSlot<Is>, &hookSslCtxNewSlot<Is>,
+            &hookSslCtxCustomVerifySlot<Is>, &hookSslSetCustomVerifySlot<Is>,
+            &hookSslGetVerifyResultSlot<Is>}...}};
+}
+
+const std::array<SslTrampolineTable, kMaxSslLibSlots> kSslTables =
+        makeSslTables(std::make_index_sequence<kMaxSslLibSlots>{});
 
 struct LoadedLib {
     std::string name;
@@ -654,48 +864,95 @@ void tryInstallProbeLocked(size_t idx, const std::vector<LoadedLib> &libs) {
     }
 }
 
-void tryInstallSslLocked(const std::vector<LoadedLib> &libs) {
-    if (g_ssl_hooks_installed || (!g_ssl_tap && !g_ssl_unpin)) return;
-    for (const auto &lib : libs) {
-        if (lib.name.find("ssl") == std::string::npos
-                && lib.name.find("boringssl") == std::string::npos
-                && lib.name.find("flutter") == std::string::npos
-                && lib.name.find("cronet") == std::string::npos) {
-            continue;
+bool matchesSslLibrary(const LoadedLib &lib) {
+    if (lib.name.find("ssl") != std::string::npos
+            || lib.name.find("boringssl") != std::string::npos
+            || lib.name.find("flutter") != std::string::npos
+            || lib.name.find("cronet") != std::string::npos) {
+        return true;
+    }
+    for (const auto &extra : g_ssl_extra_libs) {
+        if (!extra.empty() && (lib.name.find(extra) != std::string::npos || lib.path.find(extra) != std::string::npos)) {
+            return true;
         }
+    }
+    return false;
+}
+
+void tryInstallSslLocked(const std::vector<LoadedLib> &libs) {
+    if (!g_ssl_tap && !g_ssl_unpin && !g_ssl_keylog && !g_ssl_certs_enabled) return;
+    for (const auto &lib : libs) {
+        if (!matchesSslLibrary(lib)) continue;
+
+        size_t slotIdx = kMaxSslLibSlots;
+        bool alreadyHooked = false;
+        for (size_t i = 0; i < kMaxSslLibSlots; ++i) {
+            if (g_ssl_libs[i].used && g_ssl_libs[i].libPath == lib.path) {
+                alreadyHooked = true;
+                break;
+            }
+            if (!g_ssl_libs[i].used && slotIdx == kMaxSslLibSlots) {
+                slotIdx = i;
+            }
+        }
+        if (alreadyHooked || slotIdx == kMaxSslLibSlots) continue;
+
         void *handle = xdl_open(lib.path.c_str(), XDL_DEFAULT);
         if (!handle) continue;
         void *pRead = xdl_sym(handle, "SSL_read", nullptr);
         void *pWrite = xdl_sym(handle, "SSL_write", nullptr);
+        void *pCtxNew = xdl_sym(handle, "SSL_CTX_new", nullptr);
         void *pCtxVerify = xdl_sym(handle, "SSL_CTX_set_custom_verify", nullptr);
         void *pSetVerify = xdl_sym(handle, "SSL_set_custom_verify", nullptr);
         void *pGetVerify = xdl_sym(handle, "SSL_get_verify_result", nullptr);
+        void *pGetFd = xdl_sym(handle, "SSL_get_fd", nullptr);
+        void *pGetSni = xdl_sym(handle, "SSL_get_servername", nullptr);
+        void *pKeylogCb = xdl_sym(handle, "SSL_CTX_set_keylog_callback", nullptr);
+        void *pPeerCert = xdl_sym(handle, "SSL_get1_peer_certificate", nullptr);
+        if (!pPeerCert) pPeerCert = xdl_sym(handle, "SSL_get_peer_certificate", nullptr);
+        void *pI2dX509 = xdl_sym(handle, "i2d_X509", nullptr);
+        void *pX509Free = xdl_sym(handle, "X509_free", nullptr);
         xdl_close(handle);
 
+        auto &slot = g_ssl_libs[slotIdx];
+        const auto &tbl = kSslTables[slotIdx];
+        slot.sslGetFd = reinterpret_cast<int (*)(const void *)>(pGetFd);
+        slot.sslGetServername = reinterpret_cast<const char *(*)(const void *, int)>(pGetSni);
+        slot.sslCtxSetKeylogCallback = reinterpret_cast<void (*)(void *, void (*)(const void *, const char *))>(pKeylogCb);
+        slot.sslGetPeerCert = reinterpret_cast<void *(*)(const void *)>(pPeerCert);
+        slot.i2dX509 = reinterpret_cast<int (*)(void *, unsigned char **)>(pI2dX509);
+        slot.x509Free = reinterpret_cast<void (*)(void *)>(pX509Free);
+
         bool any = false;
-        if (pRead && !g_orig_ssl_read) {
-            any |= (DobbyHook(pRead, reinterpret_cast<void *>(&hookSslRead),
-                              reinterpret_cast<void **>(&g_orig_ssl_read)) == RS_SUCCESS);
+        if (pRead) {
+            any |= (DobbyHook(pRead, reinterpret_cast<void *>(tbl.readFn),
+                              reinterpret_cast<void **>(&slot.origRead)) == RS_SUCCESS);
         }
-        if (pWrite && !g_orig_ssl_write) {
-            any |= (DobbyHook(pWrite, reinterpret_cast<void *>(&hookSslWrite),
-                              reinterpret_cast<void **>(&g_orig_ssl_write)) == RS_SUCCESS);
+        if (pWrite) {
+            any |= (DobbyHook(pWrite, reinterpret_cast<void *>(tbl.writeFn),
+                              reinterpret_cast<void **>(&slot.origWrite)) == RS_SUCCESS);
         }
-        if (pCtxVerify && !g_orig_ssl_ctx_custom_verify) {
-            any |= (DobbyHook(pCtxVerify, reinterpret_cast<void *>(&hookSslCtxCustomVerify),
-                              reinterpret_cast<void **>(&g_orig_ssl_ctx_custom_verify)) == RS_SUCCESS);
+        if (pCtxNew && pKeylogCb) {
+            any |= (DobbyHook(pCtxNew, reinterpret_cast<void *>(tbl.ctxNewFn),
+                              reinterpret_cast<void **>(&slot.origCtxNew)) == RS_SUCCESS);
         }
-        if (pSetVerify && !g_orig_ssl_set_custom_verify) {
-            any |= (DobbyHook(pSetVerify, reinterpret_cast<void *>(&hookSslSetCustomVerify),
-                              reinterpret_cast<void **>(&g_orig_ssl_set_custom_verify)) == RS_SUCCESS);
+        if (pCtxVerify) {
+            any |= (DobbyHook(pCtxVerify, reinterpret_cast<void *>(tbl.ctxVerifyFn),
+                              reinterpret_cast<void **>(&slot.origCtxCustomVerify)) == RS_SUCCESS);
         }
-        if (pGetVerify && !g_orig_ssl_get_verify_result) {
-            any |= (DobbyHook(pGetVerify, reinterpret_cast<void *>(&hookSslGetVerifyResult),
-                              reinterpret_cast<void **>(&g_orig_ssl_get_verify_result)) == RS_SUCCESS);
+        if (pSetVerify) {
+            any |= (DobbyHook(pSetVerify, reinterpret_cast<void *>(tbl.setVerifyFn),
+                              reinterpret_cast<void **>(&slot.origSetCustomVerify)) == RS_SUCCESS);
+        }
+        if (pGetVerify) {
+            any |= (DobbyHook(pGetVerify, reinterpret_cast<void *>(tbl.getVerifyFn),
+                              reinterpret_cast<void **>(&slot.origGetVerifyResult)) == RS_SUCCESS);
         }
         if (any) {
-            g_ssl_hooks_installed = true;
-            ALOGD("ScriptNativeHook SSL hooks installed in %s", lib.name.c_str());
+            slot.used = true;
+            slot.libPath = lib.path;
+            ALOGD("ScriptNativeHook SSL hooks installed in %s (slot %zu, keylog=%d, certs=%d)",
+                  lib.name.c_str(), slotIdx, pKeylogCb ? 1 : 0, (pPeerCert && pI2dX509) ? 1 : 0);
         }
     }
 }
@@ -966,17 +1223,34 @@ void clearCodePatches() {
 }
 
 void configureSsl(bool tap, bool unpin) {
+    configureSslEx(tap, unpin, tap, tap, "");
+}
+
+void configureSslEx(bool tap, bool unpin, bool keylog, bool certs, const std::string &extraLibrariesCsv) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_ssl_tap = tap;
     g_ssl_unpin = unpin;
-    if (tap || unpin) {
+    g_ssl_keylog = keylog;
+    g_ssl_certs_enabled = certs;
+    if (!extraLibrariesCsv.empty()) {
+        std::istringstream iss(extraLibrariesCsv);
+        std::string tok;
+        while (std::getline(iss, tok, ',')) {
+            while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.front()))) tok.erase(tok.begin());
+            while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.back()))) tok.pop_back();
+            if (!tok.empty() && std::find(g_ssl_extra_libs.begin(), g_ssl_extra_libs.end(), tok) == g_ssl_extra_libs.end()) {
+                g_ssl_extra_libs.push_back(tok);
+            }
+        }
+    }
+    if (tap || unpin || keylog || certs) {
         tryInstallSslLocked(enumerateLoadedLibraries());
     }
 }
 
 std::string getSslTraceJson(int limit, bool clear) {
     if (limit <= 0) limit = 50;
-    if (limit > 200) limit = 200;
+    if (limit > 512) limit = 512;
     std::lock_guard<std::mutex> lock(g_ssl_mutex);
     std::ostringstream out;
     out << "{\"events\":[";
@@ -990,11 +1264,66 @@ std::string getSslTraceJson(int limit, bool clear) {
         out << "{\"seq\":" << ev.seq
             << ",\"ts_ms\":" << ev.tsMs
             << ",\"dir\":\"" << ev.dir << "\""
+            << ",\"conn_id\":\"" << jsonEscape(ev.connId) << "\""
+            << ",\"local\":\"" << jsonEscape(ev.local) << "\""
+            << ",\"peer\":\"" << jsonEscape(ev.peer) << "\""
+            << ",\"host\":\"" << jsonEscape(ev.host) << "\""
             << ",\"bytes\":" << ev.bytes
+            << ",\"payload_b64\":\"" << ev.payloadB64 << "\""
             << ",\"preview\":\"" << jsonEscape(ev.preview) << "\"}";
     }
     out << "],\"count\":" << (g_ssl_trace.size() - static_cast<size_t>(start)) << "}";
     if (clear) g_ssl_trace.clear();
+    return out.str();
+}
+
+std::string getSslKeylogJson(int limit, bool clear) {
+    if (limit <= 0) limit = 200;
+    if (limit > 512) limit = 512;
+    std::lock_guard<std::mutex> lock(g_ssl_mutex);
+    std::ostringstream out;
+    out << "{\"lines\":[";
+    int start = static_cast<int>(g_keylog_lines.size()) - limit;
+    if (start < 0) start = 0;
+    bool first = true;
+    for (size_t i = static_cast<size_t>(start); i < g_keylog_lines.size(); ++i) {
+        if (!first) out << ",";
+        first = false;
+        out << "\"" << jsonEscape(g_keylog_lines[i]) << "\"";
+    }
+    out << "],\"count\":" << (g_keylog_lines.size() - static_cast<size_t>(start)) << "}";
+    if (clear) {
+        g_keylog_lines.clear();
+        g_keylog_seen.clear();
+    }
+    return out.str();
+}
+
+std::string getSslCertsJson(int limit, bool clear) {
+    if (limit <= 0) limit = 100;
+    if (limit > 256) limit = 256;
+    std::lock_guard<std::mutex> lock(g_ssl_mutex);
+    std::ostringstream out;
+    out << "{\"certs\":[";
+    int start = static_cast<int>(g_ssl_certs.size()) - limit;
+    if (start < 0) start = 0;
+    bool first = true;
+    for (size_t i = static_cast<size_t>(start); i < g_ssl_certs.size(); ++i) {
+        const auto &c = g_ssl_certs[i];
+        if (!first) out << ",";
+        first = false;
+        out << "{\"seq\":" << c.seq
+            << ",\"ts_ms\":" << c.tsMs
+            << ",\"conn_id\":\"" << jsonEscape(c.connId) << "\""
+            << ",\"peer\":\"" << jsonEscape(c.peer) << "\""
+            << ",\"host\":\"" << jsonEscape(c.host) << "\""
+            << ",\"der_b64\":\"" << c.derB64 << "\"}";
+    }
+    out << "],\"count\":" << (g_ssl_certs.size() - static_cast<size_t>(start)) << "}";
+    if (clear) {
+        g_ssl_certs.clear();
+        g_cert_seen_ssl.clear();
+    }
     return out.str();
 }
 
@@ -1635,6 +1964,183 @@ std::string listMemoryFreezesJson() {
     }
     out << "],\"count\":" << count << "}";
     return out.str();
+}
+
+static std::atomic<bool> g_dlopen_listeners_active{false};
+static jmethodID g_cb_lib_loaded_mid = nullptr;
+static std::mutex g_alloc_mutex;
+static std::unordered_set<uintptr_t> g_tracked_allocs;
+
+void setDlopenListenersActive(bool active) {
+    g_dlopen_listeners_active.store(active, std::memory_order_release);
+}
+
+void notifyLibraryLoaded(const char *path) {
+    if (!path || !path[0] || !g_dlopen_listeners_active.load(std::memory_order_acquire) || !g_jvm) {
+        return;
+    }
+    SafeThreadSlot *tSlotCheck = SafeThreadState::findCurrent();
+    if (tSlotCheck != nullptr && tSlotCheck->flags.inJsNativeCb != 0) {
+        return;
+    }
+    JNIEnv *env = nullptr;
+    bool needDetach = false;
+    jint envRes = g_jvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (envRes == JNI_EDETACHED) {
+        if (g_jvm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+            needDetach = true;
+        } else {
+            return;
+        }
+    }
+    if (env != nullptr && ensureCallbackBridge(env)) {
+        if (g_cb_lib_loaded_mid == nullptr) {
+            std::lock_guard<std::mutex> lock(g_cb_mutex);
+            if (g_cb_lib_loaded_mid == nullptr && g_cb_cls != nullptr) {
+                g_cb_lib_loaded_mid = env->GetStaticMethodID(g_cb_cls, "onLibraryLoaded", "(Ljava/lang/String;)V");
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    g_cb_lib_loaded_mid = nullptr;
+                }
+            }
+        }
+        if (g_cb_lib_loaded_mid != nullptr) {
+            SafeThreadState::ScopedSlot slotGuard;
+            SafeThreadSlot *tSlot = slotGuard.get();
+            if (tSlot) tSlot->flags.inJsNativeCb = 1;
+            jstring pathStr = env->NewStringUTF(path);
+            if (pathStr) {
+                env->CallStaticVoidMethod(g_cb_cls, g_cb_lib_loaded_mid, pathStr);
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                env->DeleteLocalRef(pathStr);
+            }
+            if (tSlot) tSlot->flags.inJsNativeCb = 0;
+        }
+    }
+    if (needDetach) g_jvm->DetachCurrentThread();
+}
+
+uintptr_t allocMemory(size_t size) {
+    if (size == 0 || size > 16u * 1024u * 1024u) {
+        return 0;
+    }
+    void *ptr = calloc(1, size);
+    if (!ptr) return 0;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lock(g_alloc_mutex);
+    g_tracked_allocs.insert(addr);
+    return addr;
+}
+
+bool freeMemory(uintptr_t addr) {
+    if (addr == 0) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_alloc_mutex);
+        auto it = g_tracked_allocs.find(addr);
+        if (it == g_tracked_allocs.end()) return false;
+        g_tracked_allocs.erase(it);
+    }
+    free(reinterpret_cast<void *>(addr));
+    return true;
+}
+
+int64_t callNativeFunction(uintptr_t addr,
+                           int64_t a0, int64_t a1, int64_t a2,
+                           int64_t a3, int64_t a4, int64_t a5) {
+    if (addr == 0) return 0;
+    auto fn = reinterpret_cast<GenericFn>(addr);
+    return static_cast<int64_t>(fn(
+            static_cast<uintptr_t>(a0),
+            static_cast<uintptr_t>(a1),
+            static_cast<uintptr_t>(a2),
+            static_cast<uintptr_t>(a3),
+            static_cast<uintptr_t>(a4),
+            static_cast<uintptr_t>(a5)));
+}
+
+bool registerPltHook(const std::string &id,
+                     const std::string &library,
+                     const std::string &symbol,
+                     int action,
+                     int64_t returnValue) {
+    if (id.empty() || symbol.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    int idx = -1;
+    for (size_t i = 0; i < kMaxSlots; ++i) {
+        if (g_slots[i].active && g_slots[i].id == id) {
+            idx = static_cast<int>(i);
+            break;
+        }
+        if (!g_slots[i].active && idx < 0) idx = static_cast<int>(i);
+    }
+    if (idx < 0) return false;
+    Slot &slot = g_slots[static_cast<size_t>(idx)];
+    slot.active = true;
+    slot.installed = true;
+    slot.id = id;
+    slot.library = library.empty() ? "*" : library;
+    slot.symbol = symbol;
+    slot.offset = -1;
+    slot.action = action;
+    slot.returnValue = returnValue;
+    slot.targetAddr = nullptr; // PLT hook (not Dobby inline)
+    slot.origFn = nullptr;
+    slot.hits.store(0, std::memory_order_relaxed);
+    const char *libFilter = (library.empty() || library == "*") ? nullptr : library.c_str();
+    bool ok = PltHook::registerHook(libFilter, symbol.c_str(),
+                                    reinterpret_cast<void *>(kTrampolines[static_cast<size_t>(idx)]),
+                                    &slot.origFn);
+    if (ok) {
+        PltHook::applyAll();
+    } else {
+        slot.active = false;
+        slot.installed = false;
+    }
+    return ok;
+}
+
+bool unregisterHook(const std::string &id) {
+    if (id.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    bool removed = false;
+    for (auto &slot : g_slots) {
+        if (slot.active && slot.id == id) {
+            if (slot.installed && slot.targetAddr != nullptr) {
+                DobbyDestroy(slot.targetAddr);
+            }
+            slot.active = false;
+            slot.installed = false;
+            slot.id.clear();
+            slot.library.clear();
+            slot.symbol.clear();
+            slot.offset = -1;
+            slot.targetAddr = nullptr;
+            slot.origFn = nullptr;
+            slot.hits.store(0, std::memory_order_relaxed);
+            removed = true;
+        }
+    }
+    return removed;
+}
+
+void clearJsCallbackHooks() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto &slot : g_slots) {
+        if (slot.active && slot.action == ACTION_JS_CALLBACK && slot.targetAddr != nullptr) {
+            if (slot.installed) {
+                DobbyDestroy(slot.targetAddr);
+            }
+            slot.active = false;
+            slot.installed = false;
+            slot.id.clear();
+            slot.library.clear();
+            slot.symbol.clear();
+            slot.offset = -1;
+            slot.targetAddr = nullptr;
+            slot.origFn = nullptr;
+            slot.hits.store(0, std::memory_order_relaxed);
+        }
+    }
 }
 
 } // namespace ScriptNativeHook

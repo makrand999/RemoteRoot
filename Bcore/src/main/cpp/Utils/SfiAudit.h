@@ -95,6 +95,7 @@ public:
     static bool isCallerHost(uintptr_t pc);
     static bool isCallerSystemOrHost(uintptr_t pc);
     static bool isAddressOutsideGuestMemory(uintptr_t addr, size_t len);
+    static uintptr_t stripPac(uintptr_t ptr);
 
     static void recordEvent(
             SfiLayer layer,

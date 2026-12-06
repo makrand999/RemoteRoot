@@ -59,4 +59,11 @@ interface IBActivityManagerService {
     String getPackageForIntentSender(in IBinder target, int userId);
     int getUidForIntentSender(in IBinder target, int userId);
     Bundle queryGuestSfiAudit(String packageName, int userId, String command);
+    String getBridgeScriptsForPackage(String packageName);
+    byte[] readBridgeScriptDex(String scriptId);
+    void writeBridgeScriptStatus(String packageName, int userId, String statusJson);
+    String getBridgeHooksForPackage(String packageName);
+    byte[] readBridgeHookDex(String hookId);
+    void writeBridgeHookStatus(String statusJson);
+    String getDisabledBuiltinHooks(String packageName);
 }

@@ -34,6 +34,14 @@
                 android:textColor="@color/secondary_text" />
 
             <com.google.android.material.button.MaterialButton
+                android:id="@+id/presets_btn"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/plugins_presets"
+                android:textAllCaps="false" />
+
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/paste_import_btn"
                 style="@style/Widget.MaterialComponents.Button.TextButton"
                 android:layout_width="wrap_content"

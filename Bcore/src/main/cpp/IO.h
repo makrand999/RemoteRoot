@@ -76,6 +76,8 @@ public:
 
     static bool overlapsHiddenRange(uintptr_t addr, size_t len);
 
+    static void addExtraHiddenRange(uintptr_t start, uintptr_t end);
+
     struct HiddenRangeCopy {
         uintptr_t start;
         uintptr_t end;
@@ -86,6 +88,10 @@ public:
     static int getHostUid();
 
     static int getVirtualUid();
+
+    static bool spoofThreadNameIfHost(char *nameBuf16);
+
+    static bool isProcSpoofFd(int fd);
 };
 
 #endif

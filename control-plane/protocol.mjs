@@ -16,6 +16,7 @@ export const errorCodes = {
   virtual_app_not_found: -32012, invalid_guest_file_request: -32013, guest_file_unavailable: -32014,
   reset_incomplete: -32009, memory_range_invalid: -32010, memory_region_not_found: -32011,
   element_not_found: -32015, snapshot_not_found: -32016, step_failed: -32017,
+  run_not_found: -32018, run_active: -32008,
 };
 
 export class RequestError extends Error {
@@ -576,6 +577,34 @@ const validators = {
     typeof args.script_js === 'string' && args.script_js.length >= 1 && args.script_js.length <= 65536 &&
     (args.settings === undefined || isObject(args.settings)) &&
     (args.allow_hooks === undefined || typeof args.allow_hooks === 'boolean'),
+  traffic_configure: args => only(args, 'ssl_tap', 'ssl_unpin', 'keylog', 'certs', 'capture_http', 'capture_dns', 'libraries', 'clear') &&
+    (args.ssl_tap === undefined || typeof args.ssl_tap === 'boolean') &&
+    (args.ssl_unpin === undefined || typeof args.ssl_unpin === 'boolean') &&
+    (args.keylog === undefined || typeof args.keylog === 'boolean') &&
+    (args.certs === undefined || typeof args.certs === 'boolean') &&
+    (args.capture_http === undefined || typeof args.capture_http === 'boolean') &&
+    (args.capture_dns === undefined || typeof args.capture_dns === 'boolean') &&
+    (args.libraries === undefined || (Array.isArray(args.libraries) && args.libraries.length <= 16 && args.libraries.every(s => boundedStr(s, 128)))) &&
+    (args.clear === undefined || typeof args.clear === 'boolean'),
+  traffic_read: args => only(args, 'limit', 'clear', 'include_keylog', 'include_certs', 'include_sockets', 'protocol', 'peer', 'host') &&
+    (args.limit === undefined || isInteger(args.limit, 1, 512)) &&
+    (args.clear === undefined || typeof args.clear === 'boolean') &&
+    (args.include_keylog === undefined || typeof args.include_keylog === 'boolean') &&
+    (args.include_certs === undefined || typeof args.include_certs === 'boolean') &&
+    (args.include_sockets === undefined || typeof args.include_sockets === 'boolean') &&
+    (args.protocol === undefined || boundedStr(args.protocol, 64)) &&
+    (args.peer === undefined || boundedStr(args.peer, 128)) &&
+    (args.host === undefined || boundedStr(args.host, 256)),
+  traffic_clear: noArgs,
+  traffic_export_har: args => only(args, 'run_id', 'package_name', 'user_id', 'protocol', 'peer', 'host', 'save_file', 'inline') &&
+    (args.run_id === undefined || isId(args.run_id)) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)) &&
+    (args.protocol === undefined || boundedStr(args.protocol, 64)) &&
+    (args.peer === undefined || boundedStr(args.peer, 128)) &&
+    (args.host === undefined || boundedStr(args.host, 256)) &&
+    (args.save_file === undefined || typeof args.save_file === 'boolean') &&
+    (args.inline === undefined || typeof args.inline === 'boolean'),
   gms_status: args => only(args, 'user_id') &&
     (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
   install_gms_apk: args => only(args, 'artifact_id', 'user_id') &&
@@ -584,6 +613,135 @@ const validators = {
   uninstall_gms: args => only(args, 'user_id', 'package_name') &&
     (args.user_id === undefined || isInteger(args.user_id, 0, 19999)) &&
     (args.package_name === undefined || ['com.google.android.gms', 'com.android.vending', 'com.google.android.gsf'].includes(args.package_name)),
+  runs_probes: args => only(args, 'package_name') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)),
+  runs_start: args => only(args, 'package_name', 'user_id', 'probes', 'probe_config', 'label', 'launch', 'stop_existing', 'save_preset') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)) &&
+    (args.probes === undefined || (Array.isArray(args.probes) && args.probes.length <= 32 && args.probes.every(p => boundedStr(p, 64)))) &&
+    (args.probe_config === undefined || isObject(args.probe_config)) &&
+    (args.label === undefined || (typeof args.label === 'string' && args.label.length <= 200)) &&
+    (args.launch === undefined || typeof args.launch === 'boolean') &&
+    (args.stop_existing === undefined || typeof args.stop_existing === 'boolean') &&
+    (args.save_preset === undefined || typeof args.save_preset === 'boolean'),
+  runs_status: args => only(args, 'run_id', 'package_name', 'user_id') &&
+    (args.run_id === undefined || isId(args.run_id)) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
+  runs_stop: args => only(args, 'run_id', 'package_name', 'user_id', 'stop_app') &&
+    (args.run_id === undefined || isId(args.run_id)) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)) &&
+    (args.stop_app === undefined || typeof args.stop_app === 'boolean'),
+  runs_list: args => only(args, 'package_name', 'limit') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.limit === undefined || isInteger(args.limit, 1, 500)),
+  runs_get: args => only(args, 'run_id', 'package_name') &&
+    isId(args.run_id) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)),
+  runs_query: args => only(args, 'run_id', 'package_name', 'stream', 'category', 'layer', 'severity', 'contains', 'last_ms', 'offset', 'limit', 'tail') &&
+    isId(args.run_id) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.stream === undefined || boundedStr(args.stream, 64)) &&
+    (args.category === undefined || typeof args.category === 'string') &&
+    (args.layer === undefined || typeof args.layer === 'string') &&
+    (args.severity === undefined || typeof args.severity === 'string') &&
+    (args.contains === undefined || typeof args.contains === 'string') &&
+    (args.last_ms === undefined || isInteger(args.last_ms, 0, 86_400_000)) &&
+    (args.offset === undefined || isInteger(args.offset, 0, 10_000_000)) &&
+    (args.limit === undefined || isInteger(args.limit, 1, 1000)) &&
+    (args.tail === undefined || typeof args.tail === 'boolean'),
+  runs_traffic: args => only(args, 'run_id', 'package_name', 'protocol', 'dir', 'host', 'peer', 'method', 'search', 'contains', 'offset', 'limit', 'include_aux') &&
+    isId(args.run_id) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.protocol === undefined || boundedStr(args.protocol, 64)) &&
+    (args.dir === undefined || boundedStr(args.dir, 32)) &&
+    (args.host === undefined || boundedStr(args.host, 256)) &&
+    (args.peer === undefined || boundedStr(args.peer, 128)) &&
+    (args.method === undefined || boundedStr(args.method, 16)) &&
+    (args.search === undefined || typeof args.search === 'string') &&
+    (args.contains === undefined || typeof args.contains === 'string') &&
+    (args.offset === undefined || isInteger(args.offset, 0, 10_000_000)) &&
+    (args.limit === undefined || isInteger(args.limit, 1, 500)) &&
+    (args.include_aux === undefined || typeof args.include_aux === 'boolean'),
+  runs_timeline: args => only(args, 'run_id', 'package_name', 'layers', 'severity', 'contains', 'include_logcat', 'last_ms', 'offset', 'limit') &&
+    isId(args.run_id) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.layers === undefined || typeof args.layers === 'string') &&
+    (args.severity === undefined || typeof args.severity === 'string') &&
+    (args.contains === undefined || typeof args.contains === 'string') &&
+    (args.include_logcat === undefined || typeof args.include_logcat === 'boolean') &&
+    (args.last_ms === undefined || isInteger(args.last_ms, 0, 86_400_000)) &&
+    (args.offset === undefined || isInteger(args.offset, 0, 10_000_000)) &&
+    (args.limit === undefined || isInteger(args.limit, 1, 1000)),
+  runs_maps: args => only(args, 'run_id', 'package_name', 'compare_run_id', 'compare_package_name', 'kind', 'filter', 'contains', 'sort', 'include_regions', 'limit') &&
+    isId(args.run_id) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.compare_run_id === undefined || isId(args.compare_run_id)) &&
+    (args.compare_package_name === undefined || boundedStr(args.compare_package_name, 160)) &&
+    (args.kind === undefined || boundedStr(args.kind, 32)) &&
+    (args.filter === undefined || typeof args.filter === 'string') &&
+    (args.contains === undefined || typeof args.contains === 'string') &&
+    (args.sort === undefined || ['size', 'addr', 'rwx'].includes(args.sort)) &&
+    (args.include_regions === undefined || typeof args.include_regions === 'boolean') &&
+    (args.limit === undefined || isInteger(args.limit, 1, 1000)),
+  runs_export_html: args => only(args, 'run_id', 'package_name', 'save_file', 'inline') &&
+    isId(args.run_id) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.save_file === undefined || typeof args.save_file === 'boolean') &&
+    (args.inline === undefined || typeof args.inline === 'boolean'),
+  runs_export_zip: args => only(args, 'run_id', 'package_name') &&
+    isId(args.run_id) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)),
+  runs_delete: args => only(args, 'run_id', 'package_name', 'all', 'force', 'keep_latest', 'older_than_days') &&
+    (args.run_id === undefined || isId(args.run_id)) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.all === undefined || typeof args.all === 'boolean') &&
+    (args.force === undefined || typeof args.force === 'boolean') &&
+    (args.keep_latest === undefined || isInteger(args.keep_latest, 0, 500)) &&
+    (args.older_than_days === undefined || isInteger(args.older_than_days, 0, 3650)),
+  runs_preset_get: args => only(args, 'package_name') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)),
+  runs_preset_set: args => only(args, 'package_name', 'probes', 'probe_config') &&
+    boundedStr(args.package_name, 160) &&
+    Array.isArray(args.probes) && args.probes.length <= 32 && args.probes.every(p => boundedStr(p, 64)) &&
+    (args.probe_config === undefined || isObject(args.probe_config)),
+  hooks_inspect: args => only(args, 'package_name', 'user_id', 'layer', 'filter', 'include_methods') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)) &&
+    (args.layer === undefined || ['all', 'java', 'native'].includes(args.layer)) &&
+    (args.filter === undefined || typeof args.filter === 'string') &&
+    (args.include_methods === undefined || typeof args.include_methods === 'boolean'),
+  hooks_set_builtin: args => only(args, 'package_name', 'user_id', 'hook_id', 'enabled') &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)) &&
+    isId(args.hook_id) &&
+    typeof args.enabled === 'boolean',
+  plugins_install: args => isObject(args) &&
+    (args.zip_base64 === undefined || (typeof args.zip_base64 === 'string' && args.zip_base64.length <= 4 * 1024 * 1024)) &&
+    (args.bundle === undefined || isObject(args.bundle)),
+  plugins_install_preset: args => only(args, 'preset_id', 'package_name', 'enabled', 'ssl_tap', 'ssl_unpin', 'capture_http', 'capture_dns', 'libraries') &&
+    (args.preset_id === undefined || isId(args.preset_id)) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.enabled === undefined || typeof args.enabled === 'boolean') &&
+    (args.ssl_tap === undefined || typeof args.ssl_tap === 'boolean') &&
+    (args.ssl_unpin === undefined || typeof args.ssl_unpin === 'boolean') &&
+    (args.capture_http === undefined || typeof args.capture_http === 'boolean') &&
+    (args.capture_dns === undefined || typeof args.capture_dns === 'boolean') &&
+    (args.libraries === undefined || typeof args.libraries === 'string'),
+  plugins_actions: args => only(args, 'plugin_id', 'package_name', 'user_id') &&
+    (args.plugin_id === undefined || isId(args.plugin_id)) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
+  plugins_invoke: args => only(args, 'plugin_id', 'action_id', 'id', 'action', 'params', 'package_name', 'user_id') &&
+    isId(args.plugin_id ?? args.id) &&
+    isId(args.action_id ?? args.action) &&
+    (args.params === undefined || isObject(args.params)) &&
+    (args.package_name === undefined || boundedStr(args.package_name, 160)) &&
+    (args.user_id === undefined || isInteger(args.user_id, 0, 19999)),
+  plugins_export_zip: args => only(args, 'id', 'plugin_id', 'include_base64') &&
+    isId(args.id ?? args.plugin_id) &&
+    (args.include_base64 === undefined || typeof args.include_base64 === 'boolean'),
 };
 
 export const isMutation = command =>
@@ -597,7 +755,9 @@ export const isMutation = command =>
     'inspect_guest_ui', 'inspect_guest_classes', 'inspect_guest_libs', 'inspect_guest_prefs',
     'inspect_guest_instances', 'inspect_guest_databases',
     'memory_maps', 'memory_scan', 'memory_read_bytes', 'memory_pointer_chain',
-    'get_native_trace', 'get_ssl_logs', 'trace_read'].includes(command);
+    'get_native_trace', 'get_ssl_logs', 'trace_read', 'traffic_read', 'traffic_export_har',
+    'runs_probes', 'runs_status', 'runs_list', 'runs_get', 'runs_query', 'runs_traffic', 'runs_timeline', 'runs_maps', 'runs_export_html', 'runs_preset_get',
+    'hooks_inspect', 'plugins_actions', 'plugins_export_zip'].includes(command);
 
 export const supportedCommands = Object.freeze(Object.keys(validators));
 

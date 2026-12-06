@@ -92,8 +92,11 @@ public final class BridgeBrokerService extends Service {
         @Override
         public Bundle request(String method, String arguments) {
             if (!isRunnerProcess()) throw new SecurityException("Expected the BlackBox runner process");
-            boolean isScript = method != null && method.startsWith("scripts.");
-            int maxLen = isScript ? 2_097_152 : 4_096;
+            boolean isScript = method != null && (method.startsWith("scripts.") || method.startsWith("plugins."));
+            boolean isHook = method != null && method.startsWith("hooks.");
+            boolean isRun = method != null && method.startsWith("runs.");
+            boolean isTraffic = method != null && method.startsWith("traffic.");
+            int maxLen = isScript ? 4_194_304 : ((isRun || isHook || isTraffic) ? 262_144 : 4_096);
             if (shuttingDown || arguments == null || arguments.length() > maxLen) {
                 return GuestBridgeUi.error("device_not_ready");
             }
@@ -109,7 +112,7 @@ public final class BridgeBrokerService extends Service {
             }
             long now = SystemClock.elapsedRealtime();
             long deadline = agent ? Math.min(now + 120_000, params.optLong("deadline", now))
-                    : (isScript ? now + 15_000 : now + 8_000);
+                    : ((isRun || isHook || isTraffic) ? now + 25_000 : (isScript ? now + 20_000 : now + 8_000));
             if (deadline <= now) return GuestBridgeUi.error("deadline_exceeded");
             FutureTask<Bundle> task = new FutureTask<>(() -> {
                 if (shuttingDown || SystemClock.elapsedRealtime() >= deadline) {
@@ -117,6 +120,9 @@ public final class BridgeBrokerService extends Service {
                 }
                 if (agent) return execute(params, null, null);
                 if (isScript) return localScripts(method, params, deadline);
+                if (isHook) return localHooks(method, params, deadline);
+                if (isRun) return localRuns(method, params);
+                if (isTraffic) return localTraffic(method, params, deadline);
                 return localTestHooks(method, params, deadline);
             });
             if (!handler.post(task)) return GuestBridgeUi.error("device_not_ready");
@@ -181,6 +187,7 @@ public final class BridgeBrokerService extends Service {
         controlWorker.start();
         controlHandler = new Handler(controlWorker.getLooper(), this::receive);
         endpoint = new Messenger(controlHandler);
+        top.niunaijun.blackbox.bridge.runs.RunSessionManager.get(this);
         handler.post(this::recover);
         handler.postDelayed(tick, 1000);
     }
@@ -608,11 +615,39 @@ public final class BridgeBrokerService extends Service {
             case "trace_stop":
             case "trace_read":
             case "eval_script":
+            case "traffic_configure":
+            case "traffic_read":
+            case "traffic_clear":
                 if (!uiDisplayAvailable()) return GuestBridgeUi.error("device_not_ready");
                 return guest(command, args, operationDeadline);
+            case "traffic_export_har":
+                return exportTrafficHar(args, operationDeadline);
             case "gms_status": return gmsStatus(args);
             case "install_gms_apk": return installGmsApk(args, asset);
             case "uninstall_gms": return uninstallGms(args);
+            case "runs_probes":
+            case "runs_start":
+            case "runs_status":
+            case "runs_stop":
+            case "runs_list":
+            case "runs_get":
+            case "runs_query":
+            case "runs_traffic":
+            case "runs_timeline":
+            case "runs_maps":
+            case "runs_export_html":
+            case "runs_export_zip":
+            case "runs_delete":
+            case "runs_preset_get":
+            case "runs_preset_set":
+                return handleRunCommand(command, args, true);
+            case "hooks_inspect": return inspectAllHooks(args, operationDeadline);
+            case "hooks_set_builtin": return setBuiltinHookEnabled(args, operationDeadline);
+            case "plugins_install": return installPluginBundle(args, asset, operationDeadline);
+            case "plugins_install_preset": return installPluginPreset(args, operationDeadline);
+            case "plugins_actions": return pluginActions(args, operationDeadline);
+            case "plugins_invoke": return invokePluginAction(args, operationDeadline);
+            case "plugins_export_zip": return exportPluginZip(args);
             case "get_logs": return readLogs(args, operationDeadline);
             case "get_failure_bundle": return readFailureBundle();
             case "get_notifications": return readNotifications(args);
@@ -2173,7 +2208,470 @@ public final class BridgeBrokerService extends Service {
             case "scripts.delete": return deleteScript(args, deadline);
             case "scripts.reload": return reloadScripts(args, deadline);
             case "scripts.restart_app": return restartScriptApp(args);
+            case "plugins.install": return installPluginBundle(args, null, deadline);
+            case "plugins.install_preset": return installPluginPreset(args, deadline);
+            case "plugins.actions": return pluginActions(args, deadline);
+            case "plugins.invoke": return invokePluginAction(args, deadline);
+            case "plugins.export_zip": return exportPluginZip(args);
             default: return GuestBridgeUi.error("unsupported");
+        }
+    }
+
+    private Bundle localTraffic(String method, JSONObject args, long deadline) throws Exception {
+        if ("traffic.export_har".equals(method)) {
+            return exportTrafficHar(args, deadline);
+        }
+        String pkg = args.optString("package_name", packageName != null ? packageName : "").trim();
+        int filterUser = args.has("user_id") && !args.isNull("user_id") ? args.optInt("user_id", -1) : -1;
+        String guestCmd;
+        switch (method) {
+            case "traffic.configure": guestCmd = "traffic_configure"; break;
+            case "traffic.read": guestCmd = "traffic_read"; break;
+            case "traffic.clear": guestCmd = "traffic_clear"; break;
+            default: return GuestBridgeUi.error("unsupported");
+        }
+        List<ProcessRecord> procs = matchingLiveProcesses(pkg, filterUser);
+        if (procs.isEmpty()) {
+            return GuestBridgeUi.error("guest_not_running");
+        }
+        Bundle lastErr = null;
+        for (ProcessRecord pr : procs) {
+            if (SystemClock.elapsedRealtime() >= deadline) return GuestBridgeUi.error("deadline_exceeded");
+            try {
+                Bundle r = requestGuest(pr, guestCmd, args, deadline);
+                if (r.getString("error") == null) return r;
+                lastErr = r;
+            } catch (Exception ignored) {}
+        }
+        return lastErr != null ? lastErr : GuestBridgeUi.error("guest_not_running");
+    }
+
+    private Bundle exportTrafficHar(JSONObject args, long deadline) throws Exception {
+        if (args == null) args = new JSONObject();
+        String runId = args.optString("run_id", "").trim();
+        String pkg = args.optString("package_name", packageName != null ? packageName : "").trim();
+        if (!runId.isEmpty()) {
+            JSONObject res = top.niunaijun.blackbox.bridge.runs.RunSessionManager.get(this).exportRunHar(
+                    new JSONObject(args.toString()).put("run_id", runId).put("package_name", pkg));
+            return GuestBridgeUi.value(res);
+        }
+        int filterUser = args.has("user_id") && !args.isNull("user_id") ? args.optInt("user_id", -1) : -1;
+        List<ProcessRecord> procs = matchingLiveProcesses(pkg, filterUser);
+        if (procs.isEmpty()) {
+            return GuestBridgeUi.error("guest_not_running");
+        }
+        JSONArray merged = new JSONArray();
+        for (ProcessRecord pr : procs) {
+            if (SystemClock.elapsedRealtime() >= deadline) return GuestBridgeUi.error("deadline_exceeded");
+            try {
+                Bundle r = requestGuest(pr, "traffic_read", new JSONObject()
+                        .put("limit", 512)
+                        .put("clear", false)
+                        .put("include_keylog", false)
+                        .put("include_certs", false)
+                        .put("include_sockets", false)
+                        .put("protocol", args.optString("protocol", ""))
+                        .put("peer", args.optString("peer", ""))
+                        .put("host", args.optString("host", "")), deadline);
+                String json = r.getString("json");
+                if (json == null || json.isEmpty()) continue;
+                JSONObject data = new JSONObject(json);
+                JSONArray ssl = data.optJSONArray("ssl_events");
+                if (ssl != null) for (int i = 0; i < ssl.length(); i++) merged.put(ssl.get(i));
+                JSONArray sc = data.optJSONArray("script_events");
+                if (sc != null) for (int i = 0; i < sc.length(); i++) merged.put(sc.get(i));
+            } catch (Exception ignored) {}
+        }
+        JSONObject har = top.niunaijun.blackbox.bridge.scripts.GuestTrafficCollector.buildHarJson(
+                "BlackBox Live Capture", merged);
+        int entryCount = har.optJSONObject("log") != null && har.optJSONObject("log").optJSONArray("entries") != null
+                ? har.optJSONObject("log").optJSONArray("entries").length() : 0;
+        JSONObject res = new JSONObject()
+                .put("ok", true)
+                .put("package_name", pkg)
+                .put("entry_count", entryCount)
+                .put("har", har);
+        return GuestBridgeUi.value(res);
+    }
+
+    private Bundle installPluginPreset(JSONObject args, long deadline) throws Exception {
+        if (args == null) args = new JSONObject();
+        String presetId = args.optString("preset_id",
+                top.niunaijun.blackbox.bridge.scripts.NetworkInspectorPluginPreset.PRESET_NETWORK_INSPECTOR);
+        String targetPkg = args.optString("package_name", packageName != null ? packageName : "*").trim();
+        if (targetPkg.isEmpty()) targetPkg = "*";
+        try {
+            JSONObject spec = top.niunaijun.blackbox.bridge.scripts.NetworkInspectorPluginPreset.buildSpec(presetId, targetPkg);
+            if (args.has("enabled")) spec.put("enabled", args.optBoolean("enabled", true));
+            JSONObject settings = spec.optJSONObject("settings");
+            if (settings == null) settings = new JSONObject();
+            if (args.has("ssl_unpin")) settings.put("ssl_unpin", args.optBoolean("ssl_unpin", false));
+            if (args.has("ssl_tap")) settings.put("ssl_tap", args.optBoolean("ssl_tap", true));
+            if (args.has("capture_http")) settings.put("capture_http", args.optBoolean("capture_http", true));
+            if (args.has("capture_dns")) settings.put("capture_dns", args.optBoolean("capture_dns", true));
+            if (args.has("libraries")) settings.put("libraries", args.optString("libraries", ""));
+            if (settings.length() > 0) spec.put("settings", settings);
+
+            JSONObject stored = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.upsertScript(this, spec, null);
+            JSONArray reloaded = reloadLiveProcesses("*".equals(targetPkg) ? "" : targetPkg, deadline);
+            log("plugin.preset_installed");
+            return GuestBridgeUi.value(new JSONObject()
+                    .put("ok", true)
+                    .put("preset_id", presetId)
+                    .put("script", stored)
+                    .put("reloaded_processes", reloaded));
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_preset: " + e.getMessage());
+        }
+    }
+
+    private Bundle localHooks(String method, JSONObject args, long deadline) throws Exception {
+        switch (method) {
+            case "hooks.inspect": return inspectAllHooks(args, deadline);
+            case "hooks.set_builtin": return setBuiltinHookEnabled(args, deadline);
+            default: return GuestBridgeUi.error("unsupported");
+        }
+    }
+
+    private List<ProcessRecord> matchingLiveProcesses(String packageFilter, int userFilter) {
+        List<ProcessRecord> matches = new ArrayList<>();
+        List<ProcessRecord> running = BProcessManagerService.get().getRunningProcesses();
+        if (running == null) return matches;
+        for (ProcessRecord record : running) {
+            if (record == null || record.bActivityThread == null
+                    || !record.bActivityThread.asBinder().isBinderAlive()) {
+                continue;
+            }
+            if (userFilter >= 0 && record.userId != userFilter) continue;
+            String procPkg = record.getPackageName();
+            if (packageFilter != null && !packageFilter.isEmpty() && !"*".equals(packageFilter)
+                    && !packageFilter.equals(procPkg)) {
+                continue;
+            }
+            matches.add(record);
+        }
+        return matches;
+    }
+
+    private JSONObject buildNativeCatalogJson(JSONArray disabledArr) throws Exception {
+        java.util.Set<String> disabled = new java.util.HashSet<>();
+        if (disabledArr != null) {
+            for (int i = 0; i < disabledArr.length(); i++) disabled.add(disabledArr.optString(i));
+        }
+        JSONArray layers = new JSONArray();
+        layers.put(new JSONObject().put("id", "SeccompHook").put("layer", "native").put("category", "syscall_trap")
+                .put("description", "BPF trap for raw libc/svc syscalls (openat, stat, readlinkat, process_vm_readv, etc.)")
+                .put("critical", true).put("toggleable", false).put("enabled", true));
+        layers.put(new JSONObject().put("id", "LinkerHook").put("layer", "native").put("category", "linker")
+                .put("description", "Hooks dlopen/dlsym/dladdr/dl_iterate_phdr to hide host BlackBox libraries and redirect reads")
+                .put("critical", true).put("toggleable", false).put("enabled", true));
+        layers.put(new JSONObject().put("id", "PltHook").put("layer", "native").put("category", "plt_got")
+                .put("description", "GOT/PLT patching for libc & framework libs (maps spoofing, path translation, UID/PID)")
+                .put("critical", true).put("toggleable", false).put("enabled", true));
+        layers.put(new JSONObject().put("id", "ProxyStealthHook").put("layer", "native").put("category", "java_stealth")
+                .put("description", "Masks Proxy/$Proxy names and InvocationHandler inside Class.getName & java.lang.reflect.Proxy for guest callers")
+                .put("critical", false).put("toggleable", true).put("enabled", !disabled.contains("ProxyStealthHook")));
+        layers.put(new JSONObject().put("id", "StackTraceHook").put("layer", "native").put("category", "java_stealth")
+                .put("description", "Filters BlackBox frames from VMStack/Throwable stack inspection")
+                .put("critical", false).put("toggleable", false).put("enabled", true));
+        layers.put(new JSONObject().put("id", "FileSystemHook").put("layer", "native").put("category", "io_redirect")
+                .put("description", "I/O redirection & stealth blocking for /proc, /data, /sdcard")
+                .put("critical", true).put("toggleable", false).put("enabled", true));
+        layers.put(new JSONObject().put("id", "FaultTripwire").put("layer", "native").put("category", "tripwire")
+                .put("description", "Detects raw guest memory scans near hidden ranges (active during SFI audit)")
+                .put("critical", false).put("toggleable", false).put("enabled", true));
+        return new JSONObject().put("layers", layers);
+    }
+
+    private Bundle inspectAllHooks(JSONObject args, long deadline) throws Exception {
+        String pkg = args.optString("package_name", packageName != null ? packageName : "").trim();
+        int filterUser = args.has("user_id") && !args.isNull("user_id") ? args.optInt("user_id", -1) : -1;
+        String layerFilter = args.optString("layer", "").trim().toLowerCase(Locale.ROOT);
+        String nameFilter = args.optString("filter", "").trim().toLowerCase(Locale.ROOT);
+
+        JSONArray disabledBuiltin = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore
+                .listDisabledBuiltinHooks(this, pkg);
+        java.util.Set<String> disabledSet = new java.util.HashSet<>();
+        for (int i = 0; i < disabledBuiltin.length(); i++) disabledSet.add(disabledBuiltin.optString(i));
+
+        List<ProcessRecord> liveProcs = matchingLiveProcesses(pkg, filterUser);
+        JSONArray liveSnapshots = new JSONArray();
+        JSONObject primaryLive = null;
+        for (ProcessRecord pr : liveProcs) {
+            if (SystemClock.elapsedRealtime() >= deadline) break;
+            try {
+                Bundle r = requestGuest(pr, "hooks_inspect", args, deadline);
+                String json = r.getString("json");
+                if (json != null) {
+                    JSONObject obj = new JSONObject(json);
+                    liveSnapshots.put(obj);
+                    if (primaryLive == null || (pkg != null && pkg.equals(pr.processName))) {
+                        primaryLive = obj;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // Build unified builtin Java hooks list (live from guest if available, else static catalog)
+        JSONArray javaHooks = new JSONArray();
+        if (primaryLive != null && primaryLive.optJSONArray("java_hooks") != null) {
+            javaHooks = primaryLive.optJSONArray("java_hooks");
+        } else {
+            for (String id : top.niunaijun.blackbox.fake.hook.HookManager.knownBuiltinJavaHookIds()) {
+                boolean critical = "IActivityManagerProxy".equals(id) || "IPackageManagerProxy".equals(id)
+                        || "IContentProviderProxy".equals(id) || "IActivityTaskManagerProxy".equals(id)
+                        || "HCallbackProxy".equals(id) || "AppInstrumentation".equals(id) || "OsStub".equals(id);
+                javaHooks.put(new JSONObject()
+                        .put("id", id)
+                        .put("layer", "java")
+                        .put("category", "builtin_proxy")
+                        .put("enabled", !disabledSet.contains(id))
+                        .put("critical", critical)
+                        .put("toggleable", !critical)
+                        .put("hit_count", 0));
+            }
+        }
+
+        JSONObject nativeSection = buildNativeCatalogJson(disabledBuiltin);
+        if (primaryLive != null && primaryLive.optJSONObject("native_inventory") != null) {
+            nativeSection.put("live", primaryLive.optJSONObject("native_inventory"));
+        }
+
+        JSONObject dynamicSnap = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore.snapshot(this, pkg);
+        JSONObject scriptSnap = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.snapshotForApp(this, pkg, filterUser);
+
+        // Apply optional text/layer filtering
+        if (!nameFilter.isEmpty()) {
+            JSONArray filteredJava = new JSONArray();
+            for (int i = 0; i < javaHooks.length(); i++) {
+                JSONObject h = javaHooks.optJSONObject(i);
+                if (h != null && h.optString("id").toLowerCase(Locale.ROOT).contains(nameFilter)) {
+                    filteredJava.put(h);
+                }
+            }
+            javaHooks = filteredJava;
+        }
+
+        JSONObject out = new JSONObject()
+                .put("package_name", pkg)
+                .put("live", primaryLive != null)
+                .put("live_process_count", liveSnapshots.length())
+                .put("disabled_builtin_hooks", disabledBuiltin)
+                .put("java_hooks", "native".equals(layerFilter) ? new JSONArray() : javaHooks)
+                .put("native_hooks", "java".equals(layerFilter) ? new JSONObject() : nativeSection)
+                .put("dynamic_hooks", dynamicSnap)
+                .put("plugins", scriptSnap.optJSONArray("scripts"));
+        if (primaryLive != null) {
+            out.put("live_pid", primaryLive.optInt("pid"));
+            out.put("live_process_name", primaryLive.optString("process_name"));
+            if (primaryLive.has("script_status")) out.put("live_plugin_status", primaryLive.optJSONObject("script_status"));
+            if (primaryLive.has("dynamic_hook_status")) out.put("live_dynamic_status", primaryLive.optJSONObject("dynamic_hook_status"));
+        }
+        return GuestBridgeUi.value(out);
+    }
+
+    private Bundle setBuiltinHookEnabled(JSONObject args, long deadline) throws Exception {
+        String pkg = args.optString("package_name", packageName != null ? packageName : "*").trim();
+        if (pkg.isEmpty()) pkg = "*";
+        String hookId = args.optString("hook_id", "").trim();
+        boolean enabled = args.getBoolean("enabled");
+        if (hookId.isEmpty()) return GuestBridgeUi.error("invalid_hook: hook_id required");
+        if ("SeccompHook".equals(hookId) || "LinkerHook".equals(hookId)
+                || "PltHook".equals(hookId) || "FileSystemHook".equals(hookId)) {
+            return GuestBridgeUi.error("invalid_hook: core native virtualization layer cannot be disabled");
+        }
+        JSONObject persisted = top.niunaijun.blackbox.bridge.hooks.BridgeHookStore
+                .setBuiltinHookEnabled(this, pkg, hookId, enabled);
+
+        int filterUser = args.has("user_id") && !args.isNull("user_id") ? args.optInt("user_id", -1) : -1;
+        JSONArray appliedLive = new JSONArray();
+        for (ProcessRecord pr : matchingLiveProcesses("*".equals(pkg) ? "" : pkg, filterUser)) {
+            if (SystemClock.elapsedRealtime() >= deadline) break;
+            try {
+                Bundle reply = requestGuest(pr, "hooks_set_builtin",
+                        new JSONObject().put("hook_id", hookId).put("enabled", enabled), deadline);
+                String json = reply.getString("json");
+                if (json != null) appliedLive.put(new JSONObject(json));
+            } catch (Exception ignored) {}
+        }
+        persisted.put("live_updates", appliedLive);
+        log("hook.builtin_toggled");
+        return GuestBridgeUi.value(persisted);
+    }
+
+    private Bundle installPluginBundle(JSONObject args, ParcelFileDescriptor asset, long deadline) throws Exception {
+        try {
+            byte[] assetBytes = null;
+            if (asset != null) {
+                try (ParcelFileDescriptor.AutoCloseInputStream in = new ParcelFileDescriptor.AutoCloseInputStream(asset);
+                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    int total = 0;
+                    int maxBytes = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.MAX_DEX_BYTES + 1024 * 1024;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > maxBytes) return GuestBridgeUi.error("artifact_rejected");
+                        out.write(buf, 0, n);
+                    }
+                    assetBytes = out.toByteArray();
+                }
+            } else {
+                String zipB64 = args.optString("zip_base64", "").trim();
+                if (!zipB64.isEmpty()) {
+                    assetBytes = android.util.Base64.decode(zipB64, android.util.Base64.DEFAULT);
+                }
+            }
+
+            JSONObject res;
+            if (assetBytes != null && assetBytes.length >= 2 && assetBytes[0] == 'P' && assetBytes[1] == 'K') {
+                res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.installZipBundle(this, assetBytes);
+            } else if (assetBytes != null) {
+                JSONObject spec = new JSONObject(new String(assetBytes, StandardCharsets.UTF_8));
+                res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.importScriptBundle(this, spec);
+            } else if (args.has("bundle") && args.optJSONObject("bundle") != null) {
+                res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore
+                        .importScriptBundle(this, args.optJSONObject("bundle"));
+            } else {
+                res = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore
+                        .importScriptBundle(this, args);
+            }
+            String pkg = res.getJSONObject("script").optString("package_name", "*");
+            res.put("reloaded_processes", reloadLiveProcesses(pkg, deadline));
+            log("plugin.installed");
+            return GuestBridgeUi.value(res);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_script: " + e.getMessage());
+        }
+    }
+
+    private Bundle exportPluginZip(JSONObject args) throws Exception {
+        String id = args.optString("id", args.optString("plugin_id", "")).trim();
+        if (id.isEmpty()) return GuestBridgeUi.error("invalid_script: missing id");
+        try {
+            byte[] zip = top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore.exportZipBundle(this, id);
+            File exportsDir = new File(new File(top.niunaijun.blackbox.bridge.runs.RunBundleStore.defaultRoot(this),
+                    top.niunaijun.blackbox.bridge.runs.RunBundleStore.EXPORTS_DIR), "plugins");
+            if (!exportsDir.isDirectory()) {
+                //noinspection ResultOfMethodCallIgnored
+                exportsDir.mkdirs();
+            }
+            File outFile = new File(exportsDir, id + ".zip");
+            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                fos.write(zip);
+            }
+            JSONObject out = new JSONObject()
+                    .put("id", id)
+                    .put("zip_path", outFile.getAbsolutePath())
+                    .put("adb_pull_path", "/runs/exports/plugins/" + outFile.getName())
+                    .put("bytes", zip.length);
+            if (args.optBoolean("include_base64", false)) {
+                out.put("zip_base64", android.util.Base64.encodeToString(zip, android.util.Base64.NO_WRAP));
+            }
+            return GuestBridgeUi.value(out);
+        } catch (IllegalArgumentException e) {
+            return GuestBridgeUi.error("invalid_script: " + e.getMessage());
+        }
+    }
+
+    private Bundle pluginActions(JSONObject args, long deadline) throws Exception {
+        String pkg = args.optString("package_name", packageName != null ? packageName : "").trim();
+        int filterUser = args.has("user_id") && !args.isNull("user_id") ? args.optInt("user_id", -1) : -1;
+        List<ProcessRecord> procs = matchingLiveProcesses(pkg, filterUser);
+        for (ProcessRecord pr : procs) {
+            if (SystemClock.elapsedRealtime() >= deadline) return GuestBridgeUi.error("deadline_exceeded");
+            try {
+                Bundle r = requestGuest(pr, "plugins_actions", args, deadline);
+                if (r.getString("error") == null) return r;
+            } catch (Exception ignored) {}
+        }
+        return GuestBridgeUi.error("guest_not_running");
+    }
+
+    private Bundle invokePluginAction(JSONObject args, long deadline) throws Exception {
+        String pkg = args.optString("package_name", packageName != null ? packageName : "").trim();
+        int filterUser = args.has("user_id") && !args.isNull("user_id") ? args.optInt("user_id", -1) : -1;
+        List<ProcessRecord> procs = matchingLiveProcesses(pkg, filterUser);
+        Bundle lastErr = null;
+        for (ProcessRecord pr : procs) {
+            if (SystemClock.elapsedRealtime() >= deadline) return GuestBridgeUi.error("deadline_exceeded");
+            try {
+                Bundle r = requestGuest(pr, "plugins_invoke", args, deadline);
+                if (r.getString("error") == null) return r;
+                lastErr = r;
+            } catch (Exception ignored) {}
+        }
+        return lastErr != null ? lastErr : GuestBridgeUi.error("guest_not_running");
+    }
+
+    private Bundle localRuns(String method, JSONObject args) throws Exception {
+        String cmd = method.replace('.', '_');
+        return handleRunCommand(cmd, args, false);
+    }
+
+    private Bundle handleRunCommand(String command, JSONObject rawArgs, boolean defaultToLeaseTarget) throws Exception {
+        top.niunaijun.blackbox.bridge.runs.RunSessionManager mgr =
+                top.niunaijun.blackbox.bridge.runs.RunSessionManager.get(this);
+        JSONObject args = rawArgs == null ? new JSONObject() : new JSONObject(rawArgs.toString());
+        if (defaultToLeaseTarget && packageName != null && !packageName.isEmpty()) {
+            if (("runs_start".equals(command) || "runs_preset_get".equals(command) || "runs_preset_set".equals(command))
+                    && args.optString("package_name", "").trim().isEmpty()) {
+                args.put("package_name", packageName);
+                if (!args.has("user_id") && userId >= 0) {
+                    args.put("user_id", userId);
+                }
+            }
+        }
+        try {
+            switch (command) {
+                case "runs_probes":
+                    return GuestBridgeUi.value(mgr.listProbes(args.optString("package_name", "")));
+                case "runs_start": {
+                    JSONObject res = mgr.startRun(args);
+                    log("run.started");
+                    return GuestBridgeUi.value(res);
+                }
+                case "runs_status":
+                    return GuestBridgeUi.value(mgr.getStatus(args));
+                case "runs_stop": {
+                    JSONObject res = mgr.stopRun(args);
+                    log("run.stopped");
+                    return GuestBridgeUi.value(res);
+                }
+                case "runs_list":
+                    return GuestBridgeUi.value(mgr.listRuns(args));
+                case "runs_get":
+                    return GuestBridgeUi.value(mgr.getRun(args));
+                case "runs_query":
+                    return GuestBridgeUi.value(mgr.queryRun(args));
+                case "runs_traffic":
+                    return GuestBridgeUi.value(mgr.queryTraffic(args));
+                case "runs_timeline":
+                    return GuestBridgeUi.value(mgr.queryTimeline(args));
+                case "runs_maps":
+                    return GuestBridgeUi.value(mgr.queryMaps(args));
+                case "runs_export_html":
+                    return GuestBridgeUi.value(mgr.exportHtmlReport(args));
+                case "runs_export_zip":
+                    return GuestBridgeUi.value(mgr.exportRunZip(args));
+                case "runs_delete": {
+                    JSONObject res = mgr.deleteRuns(args);
+                    log("run.deleted");
+                    return GuestBridgeUi.value(res);
+                }
+                case "runs_preset_get":
+                    return GuestBridgeUi.value(mgr.getPreset(args));
+                case "runs_preset_set":
+                    return GuestBridgeUi.value(mgr.setPreset(args));
+                default:
+                    return GuestBridgeUi.error("unsupported");
+            }
+        } catch (IllegalStateException e) {
+            return GuestBridgeUi.error(e.getMessage() != null ? e.getMessage() : "operation_conflict");
+        } catch (IllegalArgumentException e) {
+            String msg = e.getMessage();
+            if ("run_not_found".equals(msg)) return GuestBridgeUi.error("run_not_found");
+            return GuestBridgeUi.error("invalid_run_request: " + (msg == null ? "bad_args" : msg));
         }
     }
 

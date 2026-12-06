@@ -61,6 +61,24 @@ public class NativeCore {
 
     public static native void hideXposed();
 
+    public static native void registerStealthClassAlias(Class<?> targetClass, String spoofedName, boolean isProxy);
+
+    public static native void setProxyStealthEnabled(boolean enabled);
+
+    public static native void setNativeHookDisabled(String hookId, boolean disabled);
+
+    public static native String getNativeHookInventory();
+
+    public static void safeRegisterStealthClassAlias(Class<?> targetClass, String spoofedName, boolean isProxy) {
+        if (targetClass == null || spoofedName == null || spoofedName.isEmpty()) {
+            return;
+        }
+        try {
+            registerStealthClassAlias(targetClass, spoofedName, isProxy);
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static native boolean disableHiddenApi();
     
     public static native boolean disableResourceLoading();
@@ -140,7 +158,13 @@ public class NativeCore {
 
     public static native void configureNativeSsl(boolean tap, boolean unpin);
 
+    public static native void configureNativeSslEx(boolean tap, boolean unpin, boolean keylog, boolean certs, String extraLibrariesCsv);
+
     public static native String getNativeSslTrace(int limit, boolean clear);
+
+    public static native String getNativeSslKeylog(int limit, boolean clear);
+
+    public static native String getNativeSslCerts(int limit, boolean clear);
 
     public static native String getNativeHookTrace(int limit, boolean clear);
 
@@ -195,6 +219,22 @@ public class NativeCore {
     public static native boolean unhookJavaMethod(int slot);
 
     public static native void clearJavaHooks();
+
+    public static native void setDlopenListenersActive(boolean active);
+
+    public static native long allocGuestMemory(int size);
+
+    public static native boolean freeGuestMemory(long address);
+
+    public static native long callGuestNativeFunction(
+            long address, long a0, long a1, long a2, long a3, long a4, long a5);
+
+    public static native boolean registerScriptPltHook(
+            String id, String library, String symbol, int action, long returnValue);
+
+    public static native boolean unregisterScriptNativeHook(String id);
+
+    public static native void clearScriptJsCallbackHooks();
 
     public static void enableSfiAudit(boolean enabled, String tracePath) {
         sSfiAuditEnabled = enabled;

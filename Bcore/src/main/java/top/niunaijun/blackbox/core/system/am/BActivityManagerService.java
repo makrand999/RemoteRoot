@@ -7,6 +7,9 @@ import android.content.Intent;
 import android.view.Display;
 
 import top.niunaijun.blackbox.bridge.BridgePolicy;
+import top.niunaijun.blackbox.bridge.hooks.BridgeHookStore;
+import top.niunaijun.blackbox.bridge.scripts.BridgeScriptStore;
+import org.json.JSONObject;
 import android.content.pm.ProviderInfo;
 import android.content.pm.ResolveInfo;
 import android.os.Binder;
@@ -176,6 +179,9 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
             ActivityManager.RunningAppProcessInfo runningAppProcessInfo = runningProcessMap.get(processRecord.pid);
             if (runningAppProcessInfo != null) {
                 runningAppProcessInfo.processName = processRecord.processName;
+                if (processRecord.info != null && processRecord.info.packageName != null) {
+                    runningAppProcessInfo.pkgList = new String[]{processRecord.info.packageName};
+                }
                 appProcessInfo.mAppProcessInfoList.add(runningAppProcessInfo);
             }
         }
@@ -416,5 +422,69 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
         req.putString("command", command);
         req.putLong("deadline", android.os.SystemClock.elapsedRealtime() + 5000L);
         return target.bActivityThread.bridgeUi(req);
+    }
+
+    @Override
+    public String getBridgeScriptsForPackage(String packageName) throws RemoteException {
+        try {
+            return BridgeScriptStore.listScriptsForPackage(BlackBoxCore.getContext(), packageName).toString();
+        } catch (Throwable t) {
+            return "[]";
+        }
+    }
+
+    @Override
+    public byte[] readBridgeScriptDex(String scriptId) throws RemoteException {
+        try {
+            return BridgeScriptStore.readDexBytes(BlackBoxCore.getContext(), scriptId);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    @Override
+    public void writeBridgeScriptStatus(String packageName, int userId, String statusJson) throws RemoteException {
+        if (statusJson == null || statusJson.isEmpty()) return;
+        try {
+            BridgeScriptStore.writeRuntimeStatus(
+                    BlackBoxCore.getContext(), packageName, userId, new JSONObject(statusJson));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public String getBridgeHooksForPackage(String packageName) throws RemoteException {
+        try {
+            return BridgeHookStore.snapshotForPackage(BlackBoxCore.getContext(), packageName).toString();
+        } catch (Throwable t) {
+            return "{\"rules\":[],\"dex_modules\":[]}";
+        }
+    }
+
+    @Override
+    public byte[] readBridgeHookDex(String hookId) throws RemoteException {
+        try {
+            return BridgeHookStore.readDexBytes(BlackBoxCore.getContext(), hookId);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    @Override
+    public void writeBridgeHookStatus(String statusJson) throws RemoteException {
+        if (statusJson == null || statusJson.isEmpty()) return;
+        try {
+            BridgeHookStore.writeGuestStatus(BlackBoxCore.getContext(), new JSONObject(statusJson));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public String getDisabledBuiltinHooks(String packageName) throws RemoteException {
+        try {
+            return BridgeHookStore.listDisabledBuiltinHooks(BlackBoxCore.getContext(), packageName).toString();
+        } catch (Throwable t) {
+            return "[]";
+        }
     }
 }

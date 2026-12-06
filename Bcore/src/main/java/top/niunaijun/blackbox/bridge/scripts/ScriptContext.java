@@ -6,8 +6,12 @@ import android.content.Intent;
 
 import org.json.JSONObject;
 
+import java.io.File;
+
+import top.niunaijun.blackbox.bridge.GuestBridgePlugins;
 import top.niunaijun.blackbox.bridge.hooks.BoundBinderInterceptor;
 import top.niunaijun.blackbox.bridge.hooks.DynamicHookRuntime;
+import top.niunaijun.blackbox.core.IOCore;
 import top.niunaijun.blackbox.core.NativeCore;
 import top.niunaijun.blackbox.fake.hook.IInjectHook;
 import top.niunaijun.blackbox.fake.hook.MethodHook;
@@ -23,6 +27,10 @@ public final class ScriptContext {
     public interface IntentInterceptor {
         /** Return false to block the intent, or true to allow (after optionally mutating it). */
         boolean onIntent(String phase, Intent intent);
+    }
+
+    public interface ActionHandler {
+        Object onAction(JSONObject params) throws Exception;
     }
 
     private final String scriptId;
@@ -93,6 +101,95 @@ public final class ScriptContext {
         return NativeCore.registerScriptNativeHook(scriptId + ":" + id, library, symbol, offset, action, returnValue);
     }
 
+    /** Registers a synchronous native onEnter/onLeave callback hook via DobbyHook. */
+    public boolean addNativeCallback(
+            String id,
+            String library,
+            String symbol,
+            long offset,
+            GuestNativeCallbackBridge.NativeCallback onEnter,
+            GuestNativeCallbackBridge.NativeCallback onLeave) {
+        String hookId = scriptId + ":nc:" + id;
+        GuestNativeCallbackBridge.register(scriptId, hookId, onEnter, onLeave);
+        return NativeCore.registerScriptNativeHookEx(hookId, library, symbol, offset, 4, 0L, false, 0);
+    }
+
+    /** Registers a non-blocking DobbyInstrument probe. */
+    public boolean addNativeProbe(
+            String id, String library, String symbol, long offset, boolean backtrace, int readStrMask) {
+        return NativeCore.registerScriptNativeProbe(scriptId + ":np:" + id, library, symbol, offset, backtrace, readStrMask);
+    }
+
+    /** Registers a PLT/GOT hook across loaded and future libraries with synchronous onEnter/onLeave callbacks. */
+    public boolean addPltHook(
+            String id,
+            String library,
+            String symbol,
+            GuestNativeCallbackBridge.NativeCallback onEnter,
+            GuestNativeCallbackBridge.NativeCallback onLeave) {
+        String hookId = scriptId + ":plt:" + id;
+        GuestNativeCallbackBridge.register(scriptId, hookId, onEnter, onLeave);
+        return NativeCore.registerScriptPltHook(hookId, library == null ? "*" : library, symbol, 4, 0L);
+    }
+
+    /** Registers a listener invoked whenever dlopen/android_dlopen_ext loads a matching library. */
+    public void onLibraryLoaded(String filter, GuestNativeCallbackBridge.LibraryLoadListener listener) {
+        GuestNativeCallbackBridge.registerLibraryListener(scriptId, filter, listener);
+    }
+
+    public long memoryAlloc(int size) {
+        return NativeCore.allocGuestMemory(size);
+    }
+
+    public boolean memoryFree(long addr) {
+        return NativeCore.freeGuestMemory(addr);
+    }
+
+    public long callNative(long address, long... args) {
+        long[] a = new long[6];
+        if (args != null) {
+            for (int i = 0; i < Math.min(6, args.length); i++) a[i] = args[i];
+        }
+        return NativeCore.callGuestNativeFunction(address, a[0], a[1], a[2], a[3], a[4], a[5]);
+    }
+
+    public void addIoRedirect(String origPath, String redirectPath, boolean isFile) {
+        IOCore.get().addRedirectRule(origPath, redirectPath, isFile);
+    }
+
+    public void addIoBlock(String path) {
+        IOCore.get().addBlackRedirect(path);
+    }
+
+    public void addNetworkRule(GuestBridgePlugins.NetworkRule rule) {
+        if (rule != null) GuestBridgePlugins.addScriptNetworkRule(rule);
+    }
+
+    /** Loads a native .so bundled inside this plugin ZIP's lib/<abi>/ or root directory. */
+    public boolean loadNativeLibrary(String libName) {
+        File so = BridgeScriptStore.resolveNativeLibrary(hostContext, scriptId, libName);
+        if (so == null || !so.isFile()) return false;
+        System.load(so.getAbsolutePath());
+        return true;
+    }
+
+    public File getNativeLibDir() {
+        return BridgeScriptStore.pluginLibsDir(hostContext, scriptId);
+    }
+
+    public File getAssetsDir() {
+        return BridgeScriptStore.pluginAssetsDir(hostContext, scriptId);
+    }
+
+    public File getAssetFile(String relativePath) {
+        if (relativePath == null || relativePath.contains("..") || relativePath.startsWith("/")) return null;
+        return new File(BridgeScriptStore.pluginAssetsDir(hostContext, scriptId), relativePath);
+    }
+
+    public File getPluginDataDir() {
+        return BridgeScriptStore.pluginDataDir(hostContext, scriptId);
+    }
+
     public void addUiRule(JSONObject uiRule) {
         ScriptUiEngine.addDynamicRule(scriptId, uiRule);
     }
@@ -119,6 +216,41 @@ public final class ScriptContext {
 
     public void recordEvent(String eventType, String detail) {
         GuestScriptRuntime.recordEvent(scriptId, eventType, detail);
+    }
+
+    /**
+     * Emits a structured telemetry event with monotonic {@code tsNs} ({@code CLOCK_MONOTONIC})
+     * into the active Run Bundle's {@code script-events.jsonl} stream and live script status.
+     */
+    public void emitEvent(String eventType, JSONObject data) {
+        GuestScriptRuntime.recordEvent(scriptId, eventType, data == null ? "" : data.toString(), data);
+    }
+
+    /**
+     * Emits a structured event into a custom named plugin stream ({@code plugin-<streamName>.jsonl})
+     * inside the active Run Bundle, which automatically appears as its own tab in Run Visualizer.
+     */
+    public void emitStream(String streamName, String eventType, JSONObject data) {
+        GuestScriptRuntime.recordStreamEvent(scriptId, streamName, eventType, data);
+    }
+
+    /** Registers a callable action that appears in the floating panel and can be invoked headlessly via plugins.invoke. */
+    public void registerAction(String actionId, String label, ActionHandler handler) {
+        registerAction(actionId, label, "", handler);
+    }
+
+    /** Registers a callable action with description for both floating panel UI and plugins.actions RPC. */
+    public void registerAction(String actionId, String label, String description, ActionHandler handler) {
+        GuestScriptRuntime.registerAction(scriptId, actionId, label, description, handler);
+    }
+
+    /** Updates a live telemetry metric displayed in the floating debug panel and returned via status/RPC. */
+    public void setMetric(String key, Object value) {
+        GuestScriptRuntime.setPluginMetric(scriptId, key, value);
+    }
+
+    public void clearMetrics() {
+        GuestScriptRuntime.clearPluginMetrics(scriptId);
     }
 
     public GuestJavaHookBridge.HookHandle hookJavaMethod(

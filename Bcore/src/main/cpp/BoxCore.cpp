@@ -22,6 +22,7 @@
 #include <Hook/SeccompHook.h>
 #include <Hook/FaultTripwire.h>
 #include <Hook/StackTraceHook.h>
+#include <Hook/ProxyStealthHook.h>
 #include "Utils/AntiDetection.h"
 #include "Utils/HexDump.h"
 #include "Utils/SfiAudit.h"
@@ -111,18 +112,70 @@ JavaVM *BoxCore::getJavaVM() {
     return VMEnv.vm;
 }
 
+static std::atomic<bool> sDisableUnixFileSystemHook{false};
+static std::atomic<bool> sDisableFileSystemHook{false};
+static std::atomic<bool> sDisableLinkerHook{false};
+static std::atomic<bool> sDisableSeccompHook{false};
+static std::atomic<bool> sDisableFaultTripwire{false};
+static std::atomic<bool> sDisableStackTraceHook{false};
+static std::atomic<bool> sDisableProxyStealthHook{false};
+static std::atomic<bool> sLinkerHookActive{false};
+static std::atomic<bool> sFileSystemHookActive{false};
+static std::atomic<bool> sUnixFsHookActive{false};
+static std::atomic<bool> sStackTraceHookActive{false};
+
+void setNativeHookDisabled(JNIEnv *env, jclass clazz, jstring hookId, jboolean disabled) {
+    if (!hookId) return;
+    const char *c = env->GetStringUTFChars(hookId, nullptr);
+    if (!c) return;
+    bool off = (disabled == JNI_TRUE);
+    if (strcmp(c, "UnixFileSystemHook") == 0) sDisableUnixFileSystemHook.store(off, std::memory_order_release);
+    else if (strcmp(c, "FileSystemHook") == 0) sDisableFileSystemHook.store(off, std::memory_order_release);
+    else if (strcmp(c, "LinkerHook") == 0) sDisableLinkerHook.store(off, std::memory_order_release);
+    else if (strcmp(c, "SeccompHook") == 0) sDisableSeccompHook.store(off, std::memory_order_release);
+    else if (strcmp(c, "FaultTripwire") == 0) sDisableFaultTripwire.store(off, std::memory_order_release);
+    else if (strcmp(c, "StackTraceHook") == 0) sDisableStackTraceHook.store(off, std::memory_order_release);
+    else if (strcmp(c, "ProxyStealthHook") == 0) {
+        sDisableProxyStealthHook.store(off, std::memory_order_release);
+        ProxyStealthHook::setActive(!off);
+    }
+    env->ReleaseStringUTFChars(hookId, c);
+}
+
 void nativeHook(JNIEnv *env) {
     BaseHook::init(env);
-    UnixFileSystemHook::init(env);
-    FileSystemHook::init();
-    LinkerHook::init();
-    SeccompHook::registerPltHooks();
+    if (!sDisableUnixFileSystemHook.load(std::memory_order_acquire)) {
+        UnixFileSystemHook::init(env);
+        sUnixFsHookActive.store(true, std::memory_order_release);
+    }
+    if (!sDisableFileSystemHook.load(std::memory_order_acquire)) {
+        FileSystemHook::init();
+        sFileSystemHookActive.store(true, std::memory_order_release);
+    }
+    if (!sDisableLinkerHook.load(std::memory_order_acquire)) {
+        LinkerHook::init();
+        sLinkerHookActive.store(true, std::memory_order_release);
+    }
+    if (!sDisableSeccompHook.load(std::memory_order_acquire)) {
+        SeccompHook::registerPltHooks();
+    }
     PltHook::applyAll();
     IO::refreshHiddenRanges();
-    FaultTripwire::init(SeccompHook::getOrigSigaction(), SeccompHook::getOrigSigaction64());
-    SeccompHook::init();
-    StackTraceHook::init(env);
+    if (!sDisableFaultTripwire.load(std::memory_order_acquire)) {
+        FaultTripwire::init(SeccompHook::getOrigSigaction(), SeccompHook::getOrigSigaction64());
+    }
+    if (!sDisableSeccompHook.load(std::memory_order_acquire)) {
+        SeccompHook::init();
+    }
+    if (!sDisableStackTraceHook.load(std::memory_order_acquire)) {
+        StackTraceHook::init(env);
+        sStackTraceHookActive.store(true, std::memory_order_release);
+    }
     VMClassLoaderHook::init(env);
+    ProxyStealthHook::init(env);
+    if (sDisableProxyStealthHook.load(std::memory_order_acquire)) {
+        ProxyStealthHook::setActive(false);
+    }
 
     BinderHook::init(env);
     DexFileHook::init(env);
@@ -446,8 +499,27 @@ void configureNativeSsl(JNIEnv *env, jclass clazz, jboolean tap, jboolean unpin)
     ScriptNativeHook::configureSsl(tap == JNI_TRUE, unpin == JNI_TRUE);
 }
 
+void configureNativeSslEx(JNIEnv *env, jclass clazz, jboolean tap, jboolean unpin,
+                          jboolean keylog, jboolean certs, jstring extra_libs_str) {
+    const char *extra = extra_libs_str ? env->GetStringUTFChars(extra_libs_str, nullptr) : nullptr;
+    ScriptNativeHook::configureSslEx(
+            tap == JNI_TRUE, unpin == JNI_TRUE, keylog == JNI_TRUE, certs == JNI_TRUE,
+            extra ? extra : "");
+    if (extra) env->ReleaseStringUTFChars(extra_libs_str, extra);
+}
+
 jstring getNativeSslTrace(JNIEnv *env, jclass clazz, jint limit, jboolean clear) {
     std::string json = ScriptNativeHook::getSslTraceJson(static_cast<int>(limit), clear == JNI_TRUE);
+    return env->NewStringUTF(json.c_str());
+}
+
+jstring getNativeSslKeylog(JNIEnv *env, jclass clazz, jint limit, jboolean clear) {
+    std::string json = ScriptNativeHook::getSslKeylogJson(static_cast<int>(limit), clear == JNI_TRUE);
+    return env->NewStringUTF(json.c_str());
+}
+
+jstring getNativeSslCerts(JNIEnv *env, jclass clazz, jint limit, jboolean clear) {
+    std::string json = ScriptNativeHook::getSslCertsJson(static_cast<int>(limit), clear == JNI_TRUE);
     return env->NewStringUTF(json.c_str());
 }
 
@@ -637,6 +709,95 @@ jlong getSfiTripwireAddress(JNIEnv *env, jclass clazz) {
     return static_cast<jlong>(FaultTripwire::getPrimaryTripwireAddr());
 }
 
+void registerStealthClassAlias(JNIEnv *env, jclass clazz, jclass targetClass, jstring spoofedName, jboolean isProxy) {
+    ProxyStealthHook::registerClassAlias(env, targetClass, spoofedName, isProxy);
+}
+
+void setProxyStealthEnabled(JNIEnv *env, jclass clazz, jboolean enabled) {
+    (void) env;
+    (void) clazz;
+    ProxyStealthHook::setActive(enabled == JNI_TRUE);
+}
+
+jstring getNativeHookInventory(JNIEnv *env, jclass clazz) {
+    (void) clazz;
+    std::vector<std::string> syms = PltHook::listRegisteredSymbols();
+    std::string json = "{";
+    json += "\"seccomp_active\":";
+    json += SeccompHook::isActive() ? "true" : "false";
+    json += ",\"proxy_stealth_active\":";
+    json += ProxyStealthHook::isActive() ? "true" : "false";
+    json += ",\"fault_tripwire_active\":";
+    json += FaultTripwire::isActive() ? "true" : "false";
+    json += ",\"linker_hook_active\":";
+    json += sLinkerHookActive.load(std::memory_order_acquire) ? "true" : "false";
+    json += ",\"file_system_hook_active\":";
+    json += sFileSystemHookActive.load(std::memory_order_acquire) ? "true" : "false";
+    json += ",\"unix_fs_hook_active\":";
+    json += sUnixFsHookActive.load(std::memory_order_acquire) ? "true" : "false";
+    json += ",\"stack_trace_hook_active\":";
+    json += sStackTraceHookActive.load(std::memory_order_acquire) ? "true" : "false";
+    json += ",\"io_redirect_enabled\":";
+    json += sIoEnabled.load(std::memory_order_acquire) ? "true" : "false";
+    json += ",\"sfi_audit_enabled\":";
+    json += SfiAudit::isEnabled() ? "true" : "false";
+    json += ",\"plt_symbol_count\":";
+    json += std::to_string(syms.size());
+    json += ",\"plt_symbols\":[";
+    for (size_t i = 0; i < syms.size(); ++i) {
+        if (i > 0) json += ",";
+        json += "\"";
+        for (char c : syms[i]) {
+            if (c == '"' || c == '\\') json += '\\';
+            json += c;
+        }
+        json += "\"";
+    }
+    json += "]}";
+    return env->NewStringUTF(json.c_str());
+}
+
+void setDlopenListenersActive(JNIEnv *env, jclass clazz, jboolean active) {
+    ScriptNativeHook::setDlopenListenersActive(active == JNI_TRUE);
+}
+
+jlong allocGuestMemory(JNIEnv *env, jclass clazz, jint size) {
+    if (size <= 0) return 0;
+    return static_cast<jlong>(ScriptNativeHook::allocMemory(static_cast<size_t>(size)));
+}
+
+jboolean freeGuestMemory(JNIEnv *env, jclass clazz, jlong addr) {
+    return ScriptNativeHook::freeMemory(static_cast<uintptr_t>(addr)) ? JNI_TRUE : JNI_FALSE;
+}
+
+jlong callGuestNativeFunction(JNIEnv *env, jclass clazz, jlong addr,
+                              jlong a0, jlong a1, jlong a2, jlong a3, jlong a4, jlong a5) {
+    return static_cast<jlong>(ScriptNativeHook::callNativeFunction(
+            static_cast<uintptr_t>(addr), a0, a1, a2, a3, a4, a5));
+}
+
+jboolean registerScriptPltHook(JNIEnv *env, jclass clazz, jstring id, jstring lib, jstring sym, jint action, jlong retVal) {
+    const char *idC = id ? env->GetStringUTFChars(id, nullptr) : "";
+    const char *libC = lib ? env->GetStringUTFChars(lib, nullptr) : "*";
+    const char *symC = sym ? env->GetStringUTFChars(sym, nullptr) : "";
+    bool ok = ScriptNativeHook::registerPltHook(idC, libC, symC, action, retVal);
+    if (id && idC) env->ReleaseStringUTFChars(id, idC);
+    if (lib && libC) env->ReleaseStringUTFChars(lib, libC);
+    if (sym && symC) env->ReleaseStringUTFChars(sym, symC);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean unregisterScriptNativeHook(JNIEnv *env, jclass clazz, jstring id) {
+    const char *idC = id ? env->GetStringUTFChars(id, nullptr) : "";
+    bool ok = ScriptNativeHook::unregisterHook(idC);
+    if (id && idC) env->ReleaseStringUTFChars(id, idC);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+void clearScriptJsCallbackHooks(JNIEnv *env, jclass clazz) {
+    ScriptNativeHook::clearJsCallbackHooks();
+}
+
 bool disableHiddenApi(JNIEnv *env, jclass clazz) {
     ALOGD("set disableHiddenApi");
     if(!disable_hidden_api(env)){
@@ -659,6 +820,10 @@ static JNINativeMethod gMethods[] = {
         {"disableHiddenApi",           "()Z",                                     (void *) disableHiddenApi},
         {"disableResourceLoading",     "()Z",                                     (void *) disableResourceLoading},
         {"hideXposed",                 "()V",                                     (void *) hideXposed},
+        {"registerStealthClassAlias",  "(Ljava/lang/Class;Ljava/lang/String;Z)V", (void *) registerStealthClassAlias},
+        {"setProxyStealthEnabled",     "(Z)V",                                    (void *) setProxyStealthEnabled},
+        {"setNativeHookDisabled",      "(Ljava/lang/String;Z)V",                  (void *) setNativeHookDisabled},
+        {"getNativeHookInventory",     "()Ljava/lang/String;",                    (void *) getNativeHookInventory},
         {"addIOAccessRule",            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", (void *) addIOAccessRule},
         {"addBlackIORule",             "(Ljava/lang/String;)V",                   (void *) addBlackIORule},
         {"configureProcSpoof",         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", (void *) configureProcSpoof},
@@ -686,7 +851,10 @@ static JNINativeMethod gMethods[] = {
         {"revertGuestCodePatch",       "(Ljava/lang/String;)Z",                   (void *) revertGuestCodePatch},
         {"clearGuestCodePatches",      "()V",                                     (void *) clearGuestCodePatches},
         {"configureNativeSsl",         "(ZZ)V",                                   (void *) configureNativeSsl},
+        {"configureNativeSslEx",       "(ZZZZLjava/lang/String;)V",               (void *) configureNativeSslEx},
         {"getNativeSslTrace",          "(IZ)Ljava/lang/String;",                  (void *) getNativeSslTrace},
+        {"getNativeSslKeylog",         "(IZ)Ljava/lang/String;",                  (void *) getNativeSslKeylog},
+        {"getNativeSslCerts",          "(IZ)Ljava/lang/String;",                  (void *) getNativeSslCerts},
         {"getNativeHookTrace",         "(IZ)Ljava/lang/String;",                  (void *) getNativeHookTrace},
         {"getGuestMemoryMaps",         "(Ljava/lang/String;)Ljava/lang/String;",  (void *) getGuestMemoryMaps},
         {"scanGuestMemory",            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;", (void *) scanGuestMemory},
@@ -704,6 +872,13 @@ static JNINativeMethod gMethods[] = {
         {"hookJavaMethod",             "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/Object;ZZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)I", (void *) hookJavaMethod},
         {"unhookJavaMethod",           "(I)Z",                                    (void *) unhookJavaMethod},
         {"clearJavaHooks",             "()V",                                     (void *) clearJavaHooks},
+        {"setDlopenListenersActive",   "(Z)V",                                    (void *) setDlopenListenersActive},
+        {"allocGuestMemory",           "(I)J",                                    (void *) allocGuestMemory},
+        {"freeGuestMemory",            "(J)Z",                                    (void *) freeGuestMemory},
+        {"callGuestNativeFunction",    "(JJJJJJJ)J",                              (void *) callGuestNativeFunction},
+        {"registerScriptPltHook",      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IJ)Z", (void *) registerScriptPltHook},
+        {"unregisterScriptNativeHook", "(Ljava/lang/String;)Z",                   (void *) unregisterScriptNativeHook},
+        {"clearScriptJsCallbackHooks", "()V",                                     (void *) clearScriptJsCallbackHooks},
 };
 
 int registerNativeMethods(JNIEnv *env, const char *className,

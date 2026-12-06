@@ -37,6 +37,7 @@ public final class BridgeHookStore {
     private static final String RULES_FILE = "rules.json";
     private static final String DEX_INDEX_FILE = "dex.json";
     private static final String STATUS_FILE = "last-status.json";
+    private static final String BUILTIN_OVERRIDES_FILE = "builtin-overrides.json";
 
     private static final Pattern ID_PATTERN = Pattern.compile("^[A-Za-z0-9_.-]{1,64}$");
     private static final Pattern CLASS_PATTERN = Pattern.compile("^[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*$");
@@ -415,7 +416,61 @@ public final class BridgeHookStore {
         return new JSONObject().put("cleared", true);
     }
 
-    public static synchronized JSONObject snapshot(Context context, String packageFilter) throws Exception {
+    public static synchronized JSONArray listDisabledBuiltinHooks(Context context, String packageName) {
+        JSONObject all = readJson(hooksDir(context), BUILTIN_OVERRIDES_FILE);
+        java.util.LinkedHashSet<String> disabled = new java.util.LinkedHashSet<>();
+        addArrayStrings(all.optJSONArray("*"), disabled);
+        if (packageName != null && !packageName.isEmpty() && !"*".equals(packageName)) {
+            addArrayStrings(all.optJSONArray(packageName), disabled);
+        }
+        JSONArray out = new JSONArray();
+        for (String id : disabled) out.put(id);
+        return out;
+    }
+
+    public static synchronized JSONObject setBuiltinHookEnabled(
+            Context context, String packageName, String hookId, boolean enabled) throws Exception {
+        String pkg = (packageName == null || packageName.trim().isEmpty()) ? "*" : packageName.trim();
+        if (!isValidPackageFilter(pkg)) {
+            throw new IllegalArgumentException("Invalid package_name: " + pkg);
+        }
+        String id = hookId == null ? "" : hookId.trim();
+        if (id.isEmpty() || !isValidId(id)) {
+            throw new IllegalArgumentException("Invalid hook_id: " + id);
+        }
+        JSONObject all = readJson(hooksDir(context), BUILTIN_OVERRIDES_FILE);
+        JSONArray cur = all.optJSONArray(pkg);
+        java.util.LinkedHashSet<String> disabled = new java.util.LinkedHashSet<>();
+        addArrayStrings(cur, disabled);
+        if (enabled) {
+            disabled.remove(id);
+        } else {
+            disabled.add(id);
+        }
+        if (disabled.isEmpty()) {
+            all.remove(pkg);
+        } else {
+            JSONArray next = new JSONArray();
+            for (String item : disabled) next.put(item);
+            all.put(pkg, next);
+        }
+        writeJson(hooksDir(context), BUILTIN_OVERRIDES_FILE, all);
+        return new JSONObject()
+                .put("package_name", pkg)
+                .put("hook_id", id)
+                .put("enabled", enabled)
+                .put("disabled_hooks", listDisabledBuiltinHooks(context, pkg));
+    }
+
+    private static void addArrayStrings(JSONArray arr, Set<String> out) {
+        if (arr == null) return;
+        for (int i = 0; i < arr.length(); i++) {
+            String s = arr.optString(i, "").trim();
+            if (!s.isEmpty()) out.add(s);
+        }
+    }
+
+    public static synchronized JSONObject snapshotForPackage(Context context, String packageFilter) throws Exception {
         JSONArray allRules = listRules(context);
         JSONArray allDex = listDexModules(context);
         JSONArray filteredRules = new JSONArray();
@@ -434,10 +489,14 @@ public final class BridgeHookStore {
                 filteredDex.put(d);
             }
         }
-        JSONObject status = readGuestStatus(context);
-        JSONObject out = new JSONObject()
+        return new JSONObject()
                 .put("rules", filteredRules)
                 .put("dex_modules", filteredDex);
+    }
+
+    public static synchronized JSONObject snapshot(Context context, String packageFilter) throws Exception {
+        JSONObject out = snapshotForPackage(context, packageFilter);
+        JSONObject status = readGuestStatus(context);
         if (status.length() > 0) {
             out.put("guest_status", status);
         }

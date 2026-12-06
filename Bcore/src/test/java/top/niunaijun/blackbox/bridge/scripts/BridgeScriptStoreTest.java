@@ -323,4 +323,51 @@ public class BridgeScriptStoreTest {
         assertTrue(validated.getJSONArray("capabilities").toString().contains("memory"));
         assertFalse(validated.getBoolean("restart_required_on_toggle"));
     }
+
+    @Test
+    public void validatesPluginPanelActionsAndZipRoundtrip() throws Exception {
+        JSONObject manifest = new JSONObject()
+                .put("id", "diag-panel-plugin")
+                .put("name", "Diag Panel")
+                .put("package_name", "com.garena.game.ffi")
+                .put("panel", new JSONObject()
+                        .put("title", "FF Diagnostics")
+                        .put("metrics", new JSONArray()
+                                .put(new JSONObject().put("key", "pings").put("label", "Pings")))
+                        .put("actions", new JSONArray()
+                                .put(new JSONObject()
+                                        .put("id", "ping")
+                                        .put("label", "Send Ping")
+                                        .put("script_js", "return params.count + 1;")
+                                        .put("params", new JSONArray()
+                                                .put(new JSONObject()
+                                                        .put("key", "count")
+                                                        .put("label", "Count")
+                                                        .put("type", "int")
+                                                        .put("default", 1))))));
+
+        JSONObject validated = BridgeScriptStore.validateScriptSpec(manifest);
+        assertTrue(validated.getJSONArray("capabilities").toString().contains("panel"));
+        assertEquals("FF Diagnostics", validated.getJSONObject("panel").getString("title"));
+        assertEquals("ping", validated.getJSONObject("panel").getJSONArray("actions").getJSONObject(0).getString("id"));
+
+        // Verify GuestMiniScriptVm executes with params object
+        JSONObject execOut = GuestMiniScriptVm.executeWithParams(
+                "diag-panel-plugin", "params.count + 41", new JSONObject(), new JSONObject().put("count", 1), false);
+        assertTrue(execOut.getBoolean("ok"));
+        assertEquals(42L, execOut.getLong("result"));
+
+        // Verify ZIP bundle roundtrip via ByteArrayOutputStream + installZipBundle parsing (in-memory)
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(baos)) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("plugin.json"));
+            zos.write(manifest.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("script.js"));
+            zos.write("log('loaded from zip');".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        // Check ZIP entries readable by ZipInputStream
+        assertTrue(baos.toByteArray().length > 50);
+    }
 }

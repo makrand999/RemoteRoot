@@ -252,8 +252,8 @@ final class AdbCommandExecutor {
                         + "  uiautomator dump [--json] [path] | screencap [-p] [path]\n"
                         + "  logcat [-d] [-t N] [filter] | dumpsys window | dumpsys meminfo [pkg|pid] [--json]\n"
                         + "  ps | pidof <pkg>\n"
-                        + "  ls / rm / cat / mkdir (for /data/local/tmp, /sdcard, /guest/<scope>/..., /proc/...)\n"
-                        + "  blackbox status|arm|disarm|release|attach|launch|stop|ui|inspect|trace|threads|meminfo|proc|failure|notifications|netlogs|clone|snapshot|plugin|hook|script|gms|cmd\n"
+                        + "  ls / rm / cat / mkdir (for /data/local/tmp, /sdcard, /runs, /guest/<scope>/..., /proc/...)\n"
+                        + "  blackbox status|arm|disarm|release|attach|launch|stop|ui|inspect|trace|threads|meminfo|proc|failure|notifications|netlogs|clone|snapshot|plugin|hook|script|runs|gms|cmd\n"
         );
     }
 
@@ -1321,34 +1321,308 @@ final class AdbCommandExecutor {
                 }
                 return 0;
             }
-            case "plugin": {
-                JSONObject cfg = args.size() >= 2 ? new JSONObject(args.get(1)) : new JSONObject();
-                io.stdout(execJson("configure_plugins", cfg, 20_000).toString(2) + "\n");
-                return 0;
-            }
+            case "plugin":
+                return cmdBlackBoxPlugin(args.subList(1, args.size()), io);
             case "hook":
                 return cmdBlackBoxHook(args.subList(1, args.size()), io);
             case "script":
                 return cmdBlackBoxScript(args.subList(1, args.size()), io);
+            case "runs":
+                return cmdBlackBoxRuns(args.subList(1, args.size()), io);
+            case "traffic":
+                return cmdBlackBoxTraffic(args.subList(1, args.size()), io);
             case "gms":
                 return cmdBlackBoxGms(args.subList(1, args.size()), io);
+            case "help":
+            case "--help":
+            case "-h":
+                io.stdout(
+                        "BlackBox Agent CLI:\n"
+                        + "  blackbox apps                                  List installed virtual apps\n"
+                        + "  blackbox runs <probes|start|status|stop|list|get|query|timeline|maps|traffic|html|export|delete>\n"
+                        + "  blackbox plugin <list|install|install-preset|actions|invoke|delete|export>\n"
+                        + "  blackbox hook <inspect|set-builtin|toggle|status|add-rule|list-rules|delete-rule>\n"
+                        + "  blackbox script <list|upsert|delete|eval|inspect-ui|inspect-classes|memory-maps|memory-scan>\n"
+                        + "  blackbox traffic <configure|read|clear>\n"
+                        + "  blackbox gms <status|install|enable|disable>\n"
+                        + "  blackbox cmd <command> [json | --b64 <base64_json>]\n");
+                return 0;
+            case "apps":
+                io.stdout(execJson("list_installed_apps", new JSONObject(), 10_000).toString(2) + "\n");
+                return 0;
             case "cmd": {
                 if (args.size() < 2) {
-                    io.stderr("usage: blackbox cmd <command> [json_args]\n"
+                    io.stderr("usage: blackbox cmd <command> [json_args | --b64 <base64_json>]\n"
                             + "commands: list_installed_apps, attach_app, launch, stop, reset_state, "
                             + "get_ui_tree, tap, swipe, type, key, screenshot, get_logs, get_failure_bundle, "
                             + "inspect_guest, sample_guest_threads, get_guest_launch_trace, "
-                            + "configure_plugins, list_hooks, get_hook_status, upsert_hook_rule, "
-                            + "delete_hook_rule, install_hook_dex, delete_hook_dex, clear_hooks\n");
+                            + "memory_maps, memory_scan, memory_read, memory_write, memory_pointer_chain, memory_freeze, "
+                            + "runs_start, runs_status, runs_stop, runs_query, runs_timeline, runs_maps, "
+                            + "plugins_actions, plugins_invoke, hooks_inspect, hooks_set_builtin, traffic_read\n");
                     return 1;
                 }
                 String targetCmd = args.get(1);
-                JSONObject cmdArgs = args.size() >= 3 ? new JSONObject(args.get(2)) : new JSONObject();
+                JSONObject cmdArgs;
+                if (args.size() >= 4 && "--b64".equals(args.get(2))) {
+                    byte[] decoded = android.util.Base64.decode(args.get(3), android.util.Base64.DEFAULT);
+                    cmdArgs = new JSONObject(new String(decoded, java.nio.charset.StandardCharsets.UTF_8));
+                } else {
+                    cmdArgs = args.size() >= 3 ? new JSONObject(args.get(2)) : new JSONObject();
+                }
                 io.stdout(execJson(targetCmd, cmdArgs, 30_000).toString(2) + "\n");
                 return 0;
             }
             default:
                 io.stderr("unknown blackbox subcommand: " + sub + "\n");
+                return 1;
+        }
+    }
+
+    private int cmdBlackBoxRuns(List<String> args, ShellIo io) throws Exception {
+        if (args.isEmpty() || "help".equals(args.get(0)) || "--help".equals(args.get(0))) {
+            io.stdout(
+                    "NewBlackbox Surgical Run Recorder commands:\n"
+                            + "  blackbox runs probes [package_name]\n"
+                            + "  blackbox runs start <package_name> [--user N] [--probes a,b,c] [--label text] [--no-launch]\n"
+                            + "  blackbox runs status [run_id|package_name]\n"
+                            + "  blackbox runs stop [run_id|package_name] [--stop-app]\n"
+                            + "  blackbox runs list [package_name] [--limit N]\n"
+                            + "  blackbox runs get <run_id> [package_name]\n"
+                            + "  blackbox runs query <run_id> [--stream sfi|logcat|timeline|traffic|script_events|hooks_env|maps|exit]\n"
+                            + "                      [--category X] [--layer X] [--severity X] [--contains X] [--last-ms N] [--limit N]\n"
+                            + "  blackbox runs traffic <run_id> [--protocol tls|http|dns] [--host X] [--peer X] [--method GET] [--search X] [--limit N]\n"
+                            + "  blackbox runs timeline <run_id> [--layers core,sfi,script,network,logcat] [--last-ms N] [--contains X] [--limit N]\n"
+                            + "  blackbox runs maps <run_id> [--kind so|dex_oat|rwx] [--filter X] [--sort size|addr|rwx] [--compare <base_run_id>]\n"
+                            + "  blackbox runs html <run_id> [package_name]\n"
+                            + "  blackbox runs har <run_id> [package_name]\n"
+                            + "  blackbox runs export <run_id> [package_name]\n"
+                            + "  blackbox runs delete <run_id> | --all [pkg] | --keep-latest N [pkg] | --older-than-days D [pkg]\n"
+                            + "  (Pull exported bundles via: adb pull /runs/exports/<file>.zip)\n"
+            );
+            return 0;
+        }
+        String action = args.get(0);
+        switch (action) {
+            case "probes": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) req.put("package_name", args.get(1));
+                io.stdout(execJson("runs_probes", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "start": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs start <package_name> [--user N] [--probes a,b] [--label text] [--no-launch]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("package_name", args.get(1));
+                for (int i = 2; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--user".equals(tok) && i + 1 < args.size()) {
+                        req.put("user_id", Integer.parseInt(args.get(++i)));
+                    } else if ("--probes".equals(tok) && i + 1 < args.size()) {
+                        JSONArray arr = new JSONArray();
+                        for (String p : args.get(++i).split(",")) {
+                            String trimmed = p.trim();
+                            if (!trimmed.isEmpty()) arr.put(trimmed);
+                        }
+                        req.put("probes", arr);
+                    } else if ("--label".equals(tok) && i + 1 < args.size()) {
+                        req.put("label", args.get(++i));
+                    } else if ("--no-launch".equals(tok)) {
+                        req.put("launch", false);
+                    } else if ("--no-stop".equals(tok)) {
+                        req.put("stop_existing", false);
+                    }
+                }
+                io.stdout(execJson("runs_start", req, 30_000).toString(2) + "\n");
+                return 0;
+            }
+            case "status": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) {
+                    String target = args.get(1);
+                    if (target.contains(".") && !target.matches("\\d{8}-\\d{6}-.*")) {
+                        req.put("package_name", target);
+                    } else {
+                        req.put("run_id", target);
+                    }
+                }
+                io.stdout(execJson("runs_status", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "stop": {
+                JSONObject req = new JSONObject();
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--stop-app".equals(tok)) {
+                        req.put("stop_app", true);
+                    } else if (tok.contains(".") && !tok.matches("\\d{8}-\\d{6}-.*")) {
+                        req.put("package_name", tok);
+                    } else {
+                        req.put("run_id", tok);
+                    }
+                }
+                io.stdout(execJson("runs_stop", req, 20_000).toString(2) + "\n");
+                return 0;
+            }
+            case "list": {
+                JSONObject req = new JSONObject();
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--limit".equals(tok) && i + 1 < args.size()) {
+                        req.put("limit", Integer.parseInt(args.get(++i)));
+                    } else if (!tok.startsWith("-")) {
+                        req.put("package_name", tok);
+                    }
+                }
+                io.stdout(execJson("runs_list", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "get": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs get <run_id> [package_name]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("run_id", args.get(1));
+                if (args.size() >= 3) req.put("package_name", args.get(2));
+                io.stdout(execJson("runs_get", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "query": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs query <run_id> [--stream sfi|logcat|timeline|...] [--last-ms N] [--limit N]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("run_id", args.get(1));
+                for (int i = 2; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--stream".equals(tok) && i + 1 < args.size()) req.put("stream", args.get(++i));
+                    else if ("--category".equals(tok) && i + 1 < args.size()) req.put("category", args.get(++i));
+                    else if ("--layer".equals(tok) && i + 1 < args.size()) req.put("layer", args.get(++i));
+                    else if ("--severity".equals(tok) && i + 1 < args.size()) req.put("severity", args.get(++i));
+                    else if ("--contains".equals(tok) && i + 1 < args.size()) req.put("contains", args.get(++i));
+                    else if ("--last-ms".equals(tok) && i + 1 < args.size()) req.put("last_ms", Long.parseLong(args.get(++i)));
+                    else if ("--offset".equals(tok) && i + 1 < args.size()) req.put("offset", Integer.parseInt(args.get(++i)));
+                    else if ("--limit".equals(tok) && i + 1 < args.size()) req.put("limit", Integer.parseInt(args.get(++i)));
+                    else if ("--tail".equals(tok)) req.put("tail", true);
+                    else if ("--head".equals(tok)) req.put("tail", false);
+                    else if ("--pkg".equals(tok) && i + 1 < args.size()) req.put("package_name", args.get(++i));
+                }
+                io.stdout(execJson("runs_query", req, 20_000).toString(2) + "\n");
+                return 0;
+            }
+            case "traffic": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs traffic <run_id> [--protocol tls|http|dns] [--host X] [--peer X] [--method M] [--search X] [--limit N]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("run_id", args.get(1));
+                for (int i = 2; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--protocol".equals(tok) && i + 1 < args.size()) req.put("protocol", args.get(++i));
+                    else if ("--dir".equals(tok) && i + 1 < args.size()) req.put("dir", args.get(++i));
+                    else if ("--host".equals(tok) && i + 1 < args.size()) req.put("host", args.get(++i));
+                    else if ("--peer".equals(tok) && i + 1 < args.size()) req.put("peer", args.get(++i));
+                    else if ("--method".equals(tok) && i + 1 < args.size()) req.put("method", args.get(++i));
+                    else if ("--search".equals(tok) && i + 1 < args.size()) req.put("search", args.get(++i));
+                    else if ("--limit".equals(tok) && i + 1 < args.size()) req.put("limit", Integer.parseInt(args.get(++i)));
+                    else if ("--offset".equals(tok) && i + 1 < args.size()) req.put("offset", Integer.parseInt(args.get(++i)));
+                    else if ("--pkg".equals(tok) && i + 1 < args.size()) req.put("package_name", args.get(++i));
+                }
+                io.stdout(execJson("runs_traffic", req, 20_000).toString(2) + "\n");
+                return 0;
+            }
+            case "har": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs har <run_id> [package_name]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("run_id", args.get(1)).put("save_file", true).put("inline", false);
+                if (args.size() >= 3) req.put("package_name", args.get(2));
+                io.stdout(execJson("traffic_export_har", req, 30_000).toString(2) + "\n");
+                return 0;
+            }
+            case "timeline": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs timeline <run_id> [--layers core,sfi,script,network,logcat] [--last-ms N] [--contains X] [--limit N]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("run_id", args.get(1));
+                for (int i = 2; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--layers".equals(tok) && i + 1 < args.size()) req.put("layers", args.get(++i));
+                    else if ("--severity".equals(tok) && i + 1 < args.size()) req.put("severity", args.get(++i));
+                    else if ("--contains".equals(tok) && i + 1 < args.size()) req.put("contains", args.get(++i));
+                    else if ("--last-ms".equals(tok) && i + 1 < args.size()) req.put("last_ms", Long.parseLong(args.get(++i)));
+                    else if ("--limit".equals(tok) && i + 1 < args.size()) req.put("limit", Integer.parseInt(args.get(++i)));
+                    else if ("--pkg".equals(tok) && i + 1 < args.size()) req.put("package_name", args.get(++i));
+                }
+                io.stdout(execJson("runs_timeline", req, 20_000).toString(2) + "\n");
+                return 0;
+            }
+            case "maps": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs maps <run_id> [--kind so|dex_oat|rwx] [--filter X] [--sort size|addr|rwx] [--compare <base_run_id>]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("run_id", args.get(1));
+                for (int i = 2; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--kind".equals(tok) && i + 1 < args.size()) req.put("kind", args.get(++i));
+                    else if ("--filter".equals(tok) && i + 1 < args.size()) req.put("filter", args.get(++i));
+                    else if ("--sort".equals(tok) && i + 1 < args.size()) req.put("sort", args.get(++i));
+                    else if ("--compare".equals(tok) && i + 1 < args.size()) req.put("compare_run_id", args.get(++i));
+                    else if ("--regions".equals(tok)) req.put("include_regions", true);
+                    else if ("--pkg".equals(tok) && i + 1 < args.size()) req.put("package_name", args.get(++i));
+                }
+                io.stdout(execJson("runs_maps", req, 20_000).toString(2) + "\n");
+                return 0;
+            }
+            case "html": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs html <run_id> [package_name]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("run_id", args.get(1)).put("save_file", true).put("inline", false);
+                if (args.size() >= 3) req.put("package_name", args.get(2));
+                io.stdout(execJson("runs_export_html", req, 30_000).toString(2) + "\n");
+                return 0;
+            }
+            case "export": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs export <run_id> [package_name]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject().put("run_id", args.get(1));
+                if (args.size() >= 3) req.put("package_name", args.get(2));
+                JSONObject res = execJson("runs_export_zip", req, 30_000);
+                String fileName = res.optString("file_name", "");
+                if (!fileName.isEmpty()) {
+                    res.put("adb_pull_path", "/runs/exports/" + fileName);
+                }
+                io.stdout(res.toString(2) + "\n");
+                return 0;
+            }
+            case "delete": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox runs delete <run_id> | --all [pkg] | --keep-latest N [pkg] | --older-than-days D [pkg]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject();
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--all".equals(tok)) req.put("all", true);
+                    else if ("--force".equals(tok)) req.put("force", true);
+                    else if ("--keep-latest".equals(tok) && i + 1 < args.size()) req.put("keep_latest", Integer.parseInt(args.get(++i)));
+                    else if ("--older-than-days".equals(tok) && i + 1 < args.size()) req.put("older_than_days", Integer.parseInt(args.get(++i)));
+                    else if (tok.contains(".") && !tok.matches("\\d{8}-\\d{6}-.*")) req.put("package_name", tok);
+                    else req.put("run_id", tok);
+                }
+                io.stdout(execJson("runs_delete", req, 25_000).toString(2) + "\n");
+                return 0;
+            }
+            default:
+                io.stderr("unknown runs action: " + action + " (try 'blackbox runs help')\n");
                 return 1;
         }
     }
@@ -1417,11 +1691,197 @@ final class AdbCommandExecutor {
         }
     }
 
+    private int cmdBlackBoxTraffic(List<String> args, ShellIo io) throws Exception {
+        if (args.isEmpty() || "help".equals(args.get(0)) || "--help".equals(args.get(0))) {
+            io.stdout(
+                    "NewBlackbox Network Traffic Inspector commands:\n"
+                            + "  blackbox traffic read [--limit N] [--protocol tls|http|dns] [--host X] [--peer X] [--sockets] [--clear]\n"
+                            + "  blackbox traffic configure [--tap|--no-tap] [--unpin|--no-unpin] [--http|--no-http] [--dns|--no-dns] [--libs a.so,b.so]\n"
+                            + "  blackbox traffic har [--pkg pkg] [--run run_id]\n"
+                            + "  blackbox traffic clear\n"
+            );
+            return 0;
+        }
+        String action = args.get(0);
+        switch (action) {
+            case "read": {
+                JSONObject req = new JSONObject().put("include_keylog", true).put("include_certs", true);
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--limit".equals(tok) && i + 1 < args.size()) req.put("limit", Integer.parseInt(args.get(++i)));
+                    else if ("--protocol".equals(tok) && i + 1 < args.size()) req.put("protocol", args.get(++i));
+                    else if ("--host".equals(tok) && i + 1 < args.size()) req.put("host", args.get(++i));
+                    else if ("--peer".equals(tok) && i + 1 < args.size()) req.put("peer", args.get(++i));
+                    else if ("--sockets".equals(tok)) req.put("include_sockets", true);
+                    else if ("--clear".equals(tok)) req.put("clear", true);
+                }
+                io.stdout(execJson("traffic_read", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "configure": {
+                JSONObject req = new JSONObject();
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--tap".equals(tok)) req.put("ssl_tap", true);
+                    else if ("--no-tap".equals(tok)) req.put("ssl_tap", false);
+                    else if ("--unpin".equals(tok)) req.put("ssl_unpin", true);
+                    else if ("--no-unpin".equals(tok)) req.put("ssl_unpin", false);
+                    else if ("--http".equals(tok)) req.put("capture_http", true);
+                    else if ("--no-http".equals(tok)) req.put("capture_http", false);
+                    else if ("--dns".equals(tok)) req.put("capture_dns", true);
+                    else if ("--no-dns".equals(tok)) req.put("capture_dns", false);
+                    else if ("--libs".equals(tok) && i + 1 < args.size()) {
+                        JSONArray libs = new JSONArray();
+                        for (String lib : args.get(++i).split(",")) {
+                            String trimmed = lib.trim();
+                            if (!trimmed.isEmpty()) libs.put(trimmed);
+                        }
+                        req.put("libraries", libs);
+                    }
+                }
+                io.stdout(execJson("traffic_configure", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "har": {
+                JSONObject req = new JSONObject().put("save_file", true).put("inline", true);
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--pkg".equals(tok) && i + 1 < args.size()) req.put("package_name", args.get(++i));
+                    else if ("--run".equals(tok) && i + 1 < args.size()) {
+                        req.put("run_id", args.get(++i));
+                        req.put("inline", false);
+                    }
+                }
+                io.stdout(execJson("traffic_export_har", req, 30_000).toString(2) + "\n");
+                return 0;
+            }
+            case "clear":
+                io.stdout(execJson("traffic_clear", new JSONObject(), 10_000).toString(2) + "\n");
+                return 0;
+            default:
+                io.stderr("unknown traffic action: " + action + "\n");
+                return 1;
+        }
+    }
+
+    private int cmdBlackBoxPlugin(List<String> args, ShellIo io) throws Exception {
+        if (args.isEmpty() || (args.get(0).startsWith("{"))) {
+            JSONObject cfg = args.isEmpty() ? new JSONObject() : new JSONObject(args.get(0));
+            io.stdout(execJson("configure_plugins", cfg, 20_000).toString(2) + "\n");
+            return 0;
+        }
+        String action = args.get(0);
+        if ("help".equals(action) || "--help".equals(action)) {
+            io.stdout(
+                    "NewBlackbox Plugin Base v1 commands:\n"
+                            + "  blackbox plugin list [package_name]\n"
+                            + "  blackbox plugin install </data/local/tmp/myplugin.zip|plugin.json>\n"
+                            + "  blackbox plugin install-preset <network_inspector> [--pkg package_name] [--unpin]\n"
+                            + "  blackbox plugin export <id>\n"
+                            + "  blackbox plugin actions [plugin_id] [--pkg package_name]\n"
+                            + "  blackbox plugin invoke <plugin_id> <action_id> [params_json] [--pkg package_name]\n"
+                            + "  blackbox plugin enable <id> | disable <id> | delete <id>\n"
+                            + "  blackbox plugin <legacy_fixture_json>\n"
+            );
+            return 0;
+        }
+        switch (action) {
+            case "list": {
+                JSONObject req = new JSONObject();
+                if (args.size() >= 2) req.put("package_name", args.get(1));
+                io.stdout(execJson("list_scripts", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "install": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox plugin install </data/local/tmp/bundle.zip|plugin.json>\n");
+                    return 1;
+                }
+                File f = resolveLocalPath(args.get(1));
+                if (f == null || !f.isFile()) {
+                    io.stderr("plugin file not found: " + args.get(1) + "\n");
+                    return 1;
+                }
+                try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)) {
+                    io.stdout(unwrapResult(bridge.execute("plugins_install", new JSONObject(), pfd, null, 25_000))
+                            .toString(2) + "\n");
+                }
+                return 0;
+            }
+            case "install-preset": {
+                JSONObject req = new JSONObject();
+                String presetId = args.size() >= 2 && !args.get(1).startsWith("-") ? args.get(1) : "network_inspector";
+                req.put("preset_id", presetId);
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--pkg".equals(tok) && i + 1 < args.size()) req.put("package_name", args.get(++i));
+                    else if ("--unpin".equals(tok)) req.put("ssl_unpin", true);
+                }
+                io.stdout(execJson("plugins_install_preset", req, 20_000).toString(2) + "\n");
+                return 0;
+            }
+            case "export": {
+                if (args.size() < 2) {
+                    io.stderr("usage: blackbox plugin export <id>\n");
+                    return 1;
+                }
+                io.stdout(execJson("plugins_export_zip", new JSONObject().put("id", args.get(1)), 15_000)
+                        .toString(2) + "\n");
+                return 0;
+            }
+            case "actions": {
+                JSONObject req = new JSONObject();
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--pkg".equals(tok) && i + 1 < args.size()) req.put("package_name", args.get(++i));
+                    else if (!tok.startsWith("-")) req.put("plugin_id", tok);
+                }
+                io.stdout(execJson("plugins_actions", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "invoke": {
+                if (args.size() < 3) {
+                    io.stderr("usage: blackbox plugin invoke <plugin_id> <action_id> [params_json] [--pkg pkg]\n");
+                    return 1;
+                }
+                JSONObject req = new JSONObject()
+                        .put("plugin_id", args.get(1))
+                        .put("action_id", args.get(2));
+                for (int i = 3; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--pkg".equals(tok) && i + 1 < args.size()) req.put("package_name", args.get(++i));
+                    else if (tok.startsWith("{")) req.put("params", new JSONObject(tok));
+                }
+                io.stdout(execJson("plugins_invoke", req, 20_000).toString(2) + "\n");
+                return 0;
+            }
+            case "enable":
+            case "disable": {
+                if (args.size() < 2) return 1;
+                io.stdout(execJson("set_script_enabled",
+                        new JSONObject().put("id", args.get(1)).put("enabled", "enable".equals(action)),
+                        15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "delete": {
+                if (args.size() < 2) return 1;
+                io.stdout(execJson("delete_script", new JSONObject().put("id", args.get(1)), 15_000)
+                        .toString(2) + "\n");
+                return 0;
+            }
+            default:
+                io.stderr("unknown plugin action: " + action + " (try 'blackbox plugin help')\n");
+                return 1;
+        }
+    }
+
     private int cmdBlackBoxHook(List<String> args, ShellIo io) throws Exception {
         if (args.isEmpty() || "help".equals(args.get(0)) || "--help".equals(args.get(0))) {
             io.stdout(
                     "NewBlackbox runtime hooks (no APK rebuild required):\n"
                             + "  blackbox hook list [package_name]\n"
+                            + "  blackbox hook inspect [package_name] [--layer java|native] [--filter substr] [--methods]\n"
+                            + "  blackbox hook toggle <package_name|*> <hook_id> <on|off>\n"
                             + "  blackbox hook status\n"
                             + "  blackbox hook add-rule <json> | --file </data/local/tmp/rule.json>\n"
                             + "  blackbox hook remove-rule <id|--all>\n"
@@ -1439,6 +1899,33 @@ final class AdbCommandExecutor {
                 JSONObject req = new JSONObject();
                 if (args.size() >= 2) req.put("package_name", args.get(1));
                 io.stdout(execJson("list_hooks", req, 10_000).toString(2) + "\n");
+                return 0;
+            }
+            case "inspect": {
+                JSONObject req = new JSONObject();
+                for (int i = 1; i < args.size(); i++) {
+                    String tok = args.get(i);
+                    if ("--layer".equals(tok) && i + 1 < args.size()) req.put("layer", args.get(++i));
+                    else if ("--filter".equals(tok) && i + 1 < args.size()) req.put("filter", args.get(++i));
+                    else if ("--methods".equals(tok)) req.put("include_methods", true);
+                    else if (!tok.startsWith("-")) req.put("package_name", tok);
+                }
+                io.stdout(execJson("hooks_inspect", req, 15_000).toString(2) + "\n");
+                return 0;
+            }
+            case "toggle":
+            case "set-builtin": {
+                if (args.size() < 4) {
+                    io.stderr("usage: blackbox hook set-builtin <package_name|*> <hook_id> <on|off|true|false>\n");
+                    return 1;
+                }
+                boolean en = "on".equalsIgnoreCase(args.get(3)) || "true".equalsIgnoreCase(args.get(3))
+                        || "enable".equalsIgnoreCase(args.get(3)) || "1".equals(args.get(3));
+                JSONObject req = new JSONObject()
+                        .put("package_name", args.get(1))
+                        .put("hook_id", args.get(2))
+                        .put("enabled", en);
+                io.stdout(execJson("hooks_set_builtin", req, 15_000).toString(2) + "\n");
                 return 0;
             }
             case "status":
@@ -2311,6 +2798,17 @@ final class AdbCommandExecutor {
 
     private File resolveLocalPath(String raw) {
         if (raw == null || raw.isEmpty()) return null;
+        if (raw.equals("/runs") || raw.startsWith("/runs/")) {
+            try {
+                File runsRoot = top.niunaijun.blackbox.bridge.runs.RunBundleStore.defaultRoot(context).getCanonicalFile();
+                String sub = raw.length() > 5 ? raw.substring(6) : "";
+                File resolved = (sub.isEmpty() ? runsRoot : new File(runsRoot, sub)).getCanonicalFile();
+                if (resolved.equals(runsRoot) || resolved.getPath().startsWith(runsRoot.getPath() + File.separator)) {
+                    return resolved;
+                }
+            } catch (IOException ignored) {}
+            return null;
+        }
         String rel;
         if (raw.equals("/data/local/tmp") || raw.startsWith("/data/local/tmp/")) {
             rel = "tmp" + raw.substring("/data/local/tmp".length());

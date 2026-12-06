@@ -60,13 +60,15 @@ class ScriptManagerActivity : BaseActivity(), ScriptDetailSheet.Host {
     private val pickScriptFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@registerForActivityResult
         lifecycleScope.launch {
-            val raw = withContext(Dispatchers.IO) {
-                contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            val rawBytes = withContext(Dispatchers.IO) {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
             }
-            if (raw.isNullOrBlank()) {
+            if (rawBytes == null || rawBytes.isEmpty()) {
                 Toast.makeText(this@ScriptManagerActivity, "Could not read file", Toast.LENGTH_SHORT).show()
+            } else if (rawBytes.size >= 2 && rawBytes[0] == 'P'.code.toByte() && rawBytes[1] == 'K'.code.toByte()) {
+                importPluginZip(rawBytes)
             } else {
-                importScriptJson(raw)
+                importScriptJson(String(rawBytes, Charsets.UTF_8))
             }
         }
     }
@@ -98,8 +100,9 @@ class ScriptManagerActivity : BaseActivity(), ScriptDetailSheet.Host {
         binding.scriptsRecycler.adapter = adapter
 
         binding.importScriptFab.setOnClickListener {
-            pickScriptFile.launch(arrayOf("application/json", "text/*", "*/*"))
+            pickScriptFile.launch(arrayOf("application/zip", "application/json", "text/*", "*/*"))
         }
+        binding.presetsBtn.setOnClickListener { showPresetInstallerDialog() }
         binding.pasteImportBtn.setOnClickListener { showPasteImportDialog() }
         binding.restartAppBtn.setOnClickListener { restartTargetApp() }
         binding.searchInput.addTextChangedListener(object : TextWatcher {
@@ -327,6 +330,75 @@ class ScriptManagerActivity : BaseActivity(), ScriptDetailSheet.Host {
             mutating = false
             if (res == null || res.has("error")) {
                 Toast.makeText(this@ScriptManagerActivity, "Delete failed", Toast.LENGTH_SHORT).show()
+            }
+            refreshScripts()
+        }
+    }
+
+    override fun onInvokePluginAction(pluginId: String, actionId: String, packageName: String, callback: (JSONObject?) -> Unit) {
+        lifecycleScope.launch {
+            val req = JSONObject()
+                .put("plugin_id", pluginId)
+                .put("action_id", actionId)
+                .put("user_id", targetUserId)
+            val effectivePkg = packageName.ifEmpty { targetPackage }
+            if (effectivePkg.isNotEmpty()) req.put("package_name", effectivePkg)
+            val res = call("plugins.invoke", req)
+            callback(res)
+            refreshScripts()
+        }
+    }
+
+    private fun showPresetInstallerDialog() {
+        val scopePkg = targetPackage.ifEmpty { "*" }
+        val scopeLabel = if (scopePkg == "*") "all apps (*)" else targetAppName.ifEmpty { scopePkg }
+        val options = arrayOf(
+            "Network Traffic Inspector (TLS + HTTP + DNS)",
+            "Network Traffic Inspector (with SSL Unpin ON)"
+        )
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Install Plugin Preset ($scopeLabel)")
+            .setItems(options) { _, which ->
+                lifecycleScope.launch {
+                    mutating = true
+                    val res = call(
+                        "plugins.install_preset",
+                        JSONObject()
+                            .put("preset_id", "network_inspector")
+                            .put("package_name", scopePkg)
+                            .put("ssl_unpin", which == 1)
+                    )
+                    mutating = false
+                    if (res == null || res.has("error")) {
+                        Toast.makeText(
+                            this@ScriptManagerActivity,
+                            res?.optString("error", "Preset install failed") ?: "Preset install failed",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        Toast.makeText(this@ScriptManagerActivity, "Installed Network Traffic Inspector", Toast.LENGTH_SHORT).show()
+                        refreshScripts()
+                    }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun importPluginZip(bytes: ByteArray) {
+        lifecycleScope.launch {
+            mutating = true
+            val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            val res = call("plugins.install", JSONObject().put("zip_base64", b64))
+            mutating = false
+            if (res == null || res.has("error")) {
+                Toast.makeText(
+                    this@ScriptManagerActivity,
+                    res?.optString("error", "Plugin ZIP install failed") ?: "Plugin ZIP install failed",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                Toast.makeText(this@ScriptManagerActivity, "Plugin bundle installed", Toast.LENGTH_SHORT).show()
             }
             refreshScripts()
         }

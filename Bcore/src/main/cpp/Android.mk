@@ -40,8 +40,10 @@ Hook/PltHook.cpp \
 Hook/SeccompHook.cpp \
 Hook/FaultTripwire.cpp \
 Hook/StackTraceHook.cpp \
+Hook/ProxyStealthHook.cpp \
 Utils/HexDump.cpp \
 Utils/AntiDetection.cpp \
+Utils/SafeThreadState.cpp \
 Utils/SfiAudit.cpp \
 Hook/VMClassLoaderHook.cpp \
 Hook/UnixFileSystemHook.cpp \

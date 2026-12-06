@@ -58,6 +58,25 @@ public class ProxyService extends Service {
         return false;
     }
 
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        String guestPkg = top.niunaijun.blackbox.app.BActivityThread.getAppPackageName();
+        if (guestPkg == null || guestPkg.isEmpty()) return;
+        if (rootIntent != null && rootIntent.getComponent() != null) {
+            String cmp = rootIntent.getComponent().getClassName();
+            if (cmp != null && !cmp.contains("ProxyActivity")) {
+                // Host BlackBox task was swiped, not this guest app's task — keep guest alive
+                return;
+            }
+        }
+        try {
+            BlackBoxCore.get().stopPackage(guestPkg, top.niunaijun.blackbox.app.BActivityThread.getUserId());
+        } catch (Throwable ignored) {
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
+    }
+
     private void showNotification() {
         NotificationCompat.Builder builder = new NotificationCompat.Builder(getApplicationContext(), getPackageName() + ".blackbox_proxy")
                 .setPriority(NotificationCompat.PRIORITY_MAX);

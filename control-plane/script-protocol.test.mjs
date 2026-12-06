@@ -66,6 +66,30 @@ test('validates script and guest inspection commands', () => {
   validateCommand({ command: 'get_native_trace', args: { limit: 50, clear: false } });
   validateCommand({ command: 'get_ssl_logs', args: { limit: 50, clear: true } });
   validateCommand({ command: 'eval_script', args: { script_js: 'memory.maps("libapp")' } });
+  validateCommand({
+    command: 'traffic_configure',
+    args: { ssl_tap: true, ssl_unpin: true, keylog: true, certs: true, capture_http: true, capture_dns: true, libraries: ['libcronet.so', 'libil2cpp.so'] },
+  });
+  assert.equal(isMutation('traffic_configure'), true);
+  validateCommand({
+    command: 'traffic_read',
+    args: { limit: 100, clear: false, include_keylog: true, include_certs: true, include_sockets: true, protocol: 'tls' },
+  });
+  assert.equal(isMutation('traffic_read'), false);
+  validateCommand({ command: 'traffic_clear', args: {} });
+  assert.equal(isMutation('traffic_clear'), true);
+  validateCommand({ command: 'traffic_export_har', args: { run_id: '20261206-103520-1339', save_file: true, inline: false } });
+  assert.equal(isMutation('traffic_export_har'), false);
+  validateCommand({ command: 'runs_traffic', args: { run_id: '20261206-103520-1339', protocol: 'tls', limit: 50 } });
+  assert.equal(isMutation('runs_traffic'), false);
+  validateCommand({ command: 'runs_timeline', args: { run_id: '20261206-103520-1339', layers: 'core,sfi,network', last_ms: 5000, limit: 200 } });
+  assert.equal(isMutation('runs_timeline'), false);
+  validateCommand({ command: 'runs_maps', args: { run_id: '20261206-103520-1339', compare_run_id: '20261206-102651-80ac', sort: 'rwx', kind: 'so' } });
+  assert.equal(isMutation('runs_maps'), false);
+  validateCommand({ command: 'runs_export_html', args: { run_id: '20261206-103520-1339', save_file: true, inline: false } });
+  assert.equal(isMutation('runs_export_html'), false);
+  validateCommand({ command: 'plugins_install_preset', args: { preset_id: 'network_inspector', package_name: 'org.example.aurixdiag', ssl_unpin: true } });
+  assert.equal(isMutation('plugins_install_preset'), true);
   validateCommand({ command: 'memory_pointer_chain', args: { library: 'libapp.so', offsets: ['0x1000', '0x18'], size: 8 } });
   assert.equal(isMutation('memory_pointer_chain'), false);
   validateCommand({

@@ -177,18 +177,17 @@ bool hookUnixMethodWithFallback(JNIEnv *env, jclass clazz, const char *className
 
 } // namespace
 
-HOOK_JNI(jstring, canonicalize0, JNIEnv *env, jobject obj, jstring path) {
-    bool inputHasBlackbox = false;
-    if (path != nullptr) {
-        const char *raw = env->GetStringUTFChars(path, nullptr);
-        if (raw != nullptr) {
-            inputHasBlackbox = strstr(raw, "/blackbox/") != nullptr;
-            env->ReleaseStringUTFChars(path, raw);
-        }
-    }
+jstring (*orig_canonicalize0)(JNIEnv *env, jobject obj, jstring path) = nullptr;
+jstring (*orig_canonicalize0_v35)(JNIEnv *env, jobject obj, jstring path, jboolean isAtLeastTargetSdk35) = nullptr;
+
+jstring canonicalizeImpl(JNIEnv *env, jobject obj, jstring path, bool useV35, jboolean isAtLeastTargetSdk35) {
+    std::string rawUtf = getStringUtf(env, path);
+    bool inputHasBlackbox = rawUtf.find("/blackbox/") != std::string::npos;
     jstring redirect = IO::redirectPath(env, path);
     jstring result = nullptr;
-    if (orig_canonicalize0 != nullptr) {
+    if (useV35 && orig_canonicalize0_v35 != nullptr) {
+        result = orig_canonicalize0_v35(env, obj, redirect, isAtLeastTargetSdk35);
+    } else if (!useV35 && orig_canonicalize0 != nullptr) {
         result = orig_canonicalize0(env, obj, redirect);
     } else if (redirect != nullptr) {
         std::string canonical = canonicalizePosix(getStringUtf(env, redirect));
@@ -208,6 +207,46 @@ HOOK_JNI(jstring, canonicalize0, JNIEnv *env, jobject obj, jstring path) {
         }
     }
     return result;
+}
+
+jstring new_canonicalize0(JNIEnv *env, jobject obj, jstring path) {
+    return canonicalizeImpl(env, obj, path, false, JNI_FALSE);
+}
+
+jstring new_canonicalize0_v35(JNIEnv *env, jobject obj, jstring path, jboolean isAtLeastTargetSdk35) {
+    return canonicalizeImpl(env, obj, path, true, isAtLeastTargetSdk35);
+}
+
+jbyteArray (*orig_unixDispatcher_realpath0)(JNIEnv *env, jclass clazz, jlong pathAddress) = nullptr;
+
+jbyteArray new_unixDispatcher_realpath0(JNIEnv *env, jclass clazz, jlong pathAddress) {
+    if (orig_unixDispatcher_realpath0 == nullptr) {
+        return nullptr;
+    }
+    const char *raw = reinterpret_cast<const char *>(static_cast<uintptr_t>(pathAddress));
+    bool inputHasBlackbox = raw != nullptr && strstr(raw, "/blackbox/") != nullptr;
+    std::string scratch;
+    const char *effective = raw != nullptr ? IO::redirectPath(raw, scratch) : nullptr;
+    jbyteArray res = orig_unixDispatcher_realpath0(env, clazz, reinterpret_cast<jlong>(effective));
+    if (!inputHasBlackbox && res != nullptr) {
+        jsize len = env->GetArrayLength(res);
+        if (len > 0 && len < PATH_MAX) {
+            char buf[PATH_MAX];
+            env->GetByteArrayRegion(res, 0, len, reinterpret_cast<jbyte *>(buf));
+            buf[len] = '\0';
+            std::string revScratch;
+            const char *mapped = IO::reverseMapPath(buf, revScratch);
+            if (mapped != buf) {
+                jsize newLen = static_cast<jsize>(strlen(mapped));
+                jbyteArray clean = env->NewByteArray(newLen);
+                if (clean != nullptr) {
+                    env->SetByteArrayRegion(clean, 0, newLen, reinterpret_cast<const jbyte *>(mapped));
+                    return clean;
+                }
+            }
+        }
+    }
+    return res;
 }
 
 HOOK_JNI(jint, getBooleanAttributes0, JNIEnv *env, jobject obj, jstring abspath) {
@@ -444,9 +483,17 @@ void UnixFileSystemHook::init(JNIEnv *env) {
         return;
     }
 
-    hookUnixMethodWithFallback(env, clazz, className, "canonicalize0",
-                               "(Ljava/lang/String;)Ljava/lang/String;",
-                               (void *) new_canonicalize0, (void **) &orig_canonicalize0);
+    jmethodID canonicalizeV35 = env->GetMethodID(clazz, "canonicalize0", "(Ljava/lang/String;Z)Ljava/lang/String;");
+    if (canonicalizeV35 != nullptr) {
+        hookUnixMethodWithFallback(env, clazz, className, "canonicalize0",
+                                   "(Ljava/lang/String;Z)Ljava/lang/String;",
+                                   (void *) new_canonicalize0_v35, (void **) &orig_canonicalize0_v35);
+    } else {
+        env->ExceptionClear();
+        hookUnixMethodWithFallback(env, clazz, className, "canonicalize0",
+                                   "(Ljava/lang/String;)Ljava/lang/String;",
+                                   (void *) new_canonicalize0, (void **) &orig_canonicalize0);
+    }
     hookUnixMethodWithFallback(env, clazz, className, "getBooleanAttributes0",
                                "(Ljava/lang/String;)I",
                                (void *) new_getBooleanAttributes0, (void **) &orig_getBooleanAttributes0);
@@ -476,4 +523,20 @@ void UnixFileSystemHook::init(JNIEnv *env) {
                                (void *) new_getSpace0, (void **) &orig_getSpace0);
 
     env->DeleteLocalRef(clazz);
+
+    const char *dispatcherName = "sun/nio/fs/UnixNativeDispatcher";
+    jclass dispatcherCls = env->FindClass(dispatcherName);
+    if (dispatcherCls != nullptr) {
+        jmethodID realpathMid = env->GetStaticMethodID(dispatcherCls, "realpath0", "(J)[B");
+        if (realpathMid != nullptr) {
+            JniHook::HookJniFun(env, dispatcherName, "realpath0", "(J)[B",
+                                (void *) new_unixDispatcher_realpath0,
+                                (void **) &orig_unixDispatcher_realpath0, true);
+        } else {
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(dispatcherCls);
+    } else {
+        env->ExceptionClear();
+    }
 }

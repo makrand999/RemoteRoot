@@ -9,6 +9,7 @@ public:
     static void init(JNIEnv *env);
     static bool isCallerBlackBox(JNIEnv *env);
     static bool isCallerBlackBoxOrFrameworkComponent(JNIEnv *env);
+    static bool isCallerGuestForStealth(JNIEnv *env);
 };
 
 #endif

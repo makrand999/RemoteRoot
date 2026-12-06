@@ -4,6 +4,21 @@
 
 
     <item
+            android:id="@+id/main_runs"
+            android:title="@string/run_manager"
+            app:showAsAction="never" />
+
+    <item
+            android:id="@+id/main_hooks"
+            android:title="@string/hook_inspector"
+            app:showAsAction="never" />
+
+    <item
+            android:id="@+id/main_traffic"
+            android:title="@string/network_inspector"
+            app:showAsAction="never" />
+
+    <item
             android:id="@+id/main_scripts"
             android:title="@string/script_manager"
             app:showAsAction="never" />

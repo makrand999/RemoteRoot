@@ -243,6 +243,75 @@ public class ActivityManagerCommonProxy {
         }
     }
 
+    @ProxyMethod("getTasks")
+    public static class GetTasks extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            Object res = method.invoke(who, args);
+            sanitizeTaskList(res);
+            return res;
+        }
+    }
+
+    @ProxyMethod("getRecentTasks")
+    public static class GetRecentTasks extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            Object res = method.invoke(who, args);
+            sanitizeTaskList(res);
+            return res;
+        }
+    }
+
+    private static void sanitizeTaskList(Object res) {
+        if (res == null) return;
+        String hostPkg = BlackBoxCore.getHostPkg();
+        String guestPkg = BActivityThread.getAppPackageName();
+        if (hostPkg == null || hostPkg.isEmpty() || guestPkg == null || guestPkg.isEmpty()) return;
+        java.util.List<?> list = null;
+        if (res instanceof java.util.List) {
+            list = (java.util.List<?>) res;
+        } else {
+            try {
+                java.lang.reflect.Method getList = res.getClass().getMethod("getList");
+                Object inner = getList.invoke(res);
+                if (inner instanceof java.util.List) list = (java.util.List<?>) inner;
+            } catch (Throwable ignored) {}
+        }
+        if (list == null) return;
+        for (Object item : list) {
+            if (item == null) continue;
+            sanitizeComponentField(item, "baseActivity", hostPkg, guestPkg);
+            sanitizeComponentField(item, "topActivity", hostPkg, guestPkg);
+            sanitizeComponentField(item, "origActivity", hostPkg, guestPkg);
+            sanitizeComponentField(item, "realActivity", hostPkg, guestPkg);
+            try {
+                java.lang.reflect.Field f = item.getClass().getField("baseIntent");
+                Object intentObj = f.get(item);
+                if (intentObj instanceof Intent) {
+                    Intent intent = (Intent) intentObj;
+                    ComponentName cn = intent.getComponent();
+                    if (cn != null && (hostPkg.equals(cn.getPackageName()) || cn.getClassName().contains("ProxyActivity"))) {
+                        intent.setComponent(new ComponentName(guestPkg, guestPkg + ".MainActivity"));
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void sanitizeComponentField(Object obj, String fieldName, String hostPkg, String guestPkg) {
+        try {
+            java.lang.reflect.Field f = obj.getClass().getField(fieldName);
+            Object val = f.get(obj);
+            if (val instanceof ComponentName) {
+                ComponentName cn = (ComponentName) val;
+                if (hostPkg.equals(cn.getPackageName()) || cn.getClassName().contains("ProxyActivity")) {
+                    f.set(obj, new ComponentName(guestPkg, guestPkg + ".MainActivity"));
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     @ProxyMethod("getCallingPackage")
     public static class getCallingPackage extends MethodHook {
         @Override

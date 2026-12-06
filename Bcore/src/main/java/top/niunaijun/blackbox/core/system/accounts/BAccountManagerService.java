@@ -111,7 +111,72 @@ public class BAccountManagerService extends IBAccountManagerService.Stub impleme
 
     @Override
     public void onPackageUninstalled(String packageName, boolean isRemove, int userId) {
+        removeAccountsForPackage(packageName, userId);
         loadAuthenticatorCache(null);
+    }
+
+    public void removeAccountsForPackage(String packageName, int userId) {
+        if (TextUtils.isEmpty(packageName)) {
+            return;
+        }
+        Map<String, AuthenticatorInfo> pkgAuthenticators = new HashMap<>();
+        try {
+            Intent intent = new Intent(AccountManager.ACTION_AUTHENTICATOR_INTENT);
+            intent.setPackage(packageName);
+            generateServicesMap(
+                    mPms.queryIntentServices(intent, PackageManager.GET_META_DATA, BUserHandle.USER_ALL),
+                    pkgAuthenticators, new RegisteredServicesParser());
+        } catch (Throwable t) {
+            Slog.w(TAG, "Failed to query authenticators for " + packageName, t);
+        }
+        for (Map.Entry<String, AuthenticatorInfo> entry : mAuthenticatorCache.authenticators.entrySet()) {
+            AuthenticatorInfo info = entry.getValue();
+            if (info != null && ((info.serviceInfo != null && packageName.equals(info.serviceInfo.packageName))
+                    || (info.desc != null && packageName.equals(info.desc.packageName)))) {
+                pkgAuthenticators.put(entry.getKey(), info);
+            }
+        }
+
+        BUserAccounts userAccounts = getUserAccounts(userId);
+        if (userAccounts == null) {
+            return;
+        }
+        boolean removed = false;
+        synchronized (userAccounts.lock) {
+            Iterator<BAccount> it = userAccounts.accounts.iterator();
+            while (it.hasNext()) {
+                BAccount bAccount = it.next();
+                if (bAccount == null || bAccount.account == null) {
+                    continue;
+                }
+                String type = bAccount.account.type;
+                boolean ownedByPkg = (type != null && pkgAuthenticators.containsKey(type))
+                        || (type != null && (type.equals(packageName) || type.startsWith(packageName + ".")));
+                if (ownedByPkg) {
+                    Slog.d(TAG, "Removing virtual account for cleared package " + packageName
+                            + ": " + bAccount.account.name + " (" + type + ")");
+                    it.remove();
+                    removed = true;
+                }
+            }
+        }
+        if (removed) {
+            synchronized (mTokenCaches) {
+                Iterator<TokenCache> tokenIt = mTokenCaches.iterator();
+                while (tokenIt.hasNext()) {
+                    TokenCache tc = tokenIt.next();
+                    if (tc != null && tc.userId == userId && tc.account != null) {
+                        String type = tc.account.type;
+                        boolean ownedByPkg = (type != null && pkgAuthenticators.containsKey(type))
+                                || (type != null && (type.equals(packageName) || type.startsWith(packageName + ".")));
+                        if (ownedByPkg) {
+                            tokenIt.remove();
+                        }
+                    }
+                }
+            }
+            saveAllAccounts();
+        }
     }
 
     @Override

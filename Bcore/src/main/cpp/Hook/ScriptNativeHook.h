@@ -49,7 +49,10 @@ bool revertCodePatch(const std::string &id);
 void clearCodePatches();
 
 void configureSsl(bool tap, bool unpin);
+void configureSslEx(bool tap, bool unpin, bool keylog, bool certs, const std::string &extraLibrariesCsv);
 std::string getSslTraceJson(int limit, bool clear);
+std::string getSslKeylogJson(int limit, bool clear);
+std::string getSslCertsJson(int limit, bool clear);
 
 void applyPending();
 void clearAll();
@@ -79,6 +82,23 @@ bool setMemoryFreeze(const std::string &id,
 bool removeMemoryFreeze(const std::string &id);
 void clearMemoryFreezes();
 std::string listMemoryFreezesJson();
+
+void setDlopenListenersActive(bool active);
+void notifyLibraryLoaded(const char *path);
+
+uintptr_t allocMemory(size_t size);
+bool freeMemory(uintptr_t addr);
+int64_t callNativeFunction(uintptr_t addr,
+                           int64_t a0, int64_t a1, int64_t a2,
+                           int64_t a3, int64_t a4, int64_t a5);
+
+bool registerPltHook(const std::string &id,
+                     const std::string &library,
+                     const std::string &symbol,
+                     int action,
+                     int64_t returnValue);
+bool unregisterHook(const std::string &id);
+void clearJsCallbackHooks();
 
 } // namespace ScriptNativeHook
 

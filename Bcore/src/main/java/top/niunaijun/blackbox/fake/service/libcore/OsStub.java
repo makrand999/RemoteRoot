@@ -46,36 +46,84 @@ public class OsStub extends ClassInvocationStub {
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-        if (args != null) {
+        String methodName = method != null ? method.getName() : "";
+        boolean skipArgRedirect = "setenv".equals(methodName) || "unsetenv".equals(methodName);
+        if (args != null && !skipArgRedirect) {
             boolean ioReady = IOCore.get().isRedirectEnabled();
             for (int i = 0; i < args.length; i++) {
                 if (args[i] == null)
                     continue;
                 if (args[i] instanceof String && ((String) args[i]).startsWith("/")) {
                     String orig = (String) args[i];
-                    if (NativeCore.isSfiAuditEnabled() && containsHostMarker(orig)) {
+                    if (NativeCore.isSfiAuditEnabled() && containsHostMarker(orig)
+                            && !orig.contains("/blackbox/run-arm/")
+                            && !orig.contains("/blackbox/sfi-audit/")
+                            && !orig.contains("/test-bridge/")) {
                         NativeCore.recordJavaAuditEvent(
                                 "CRITICAL_HOST_LEAK", "JAVA", orig, "LEAK_DETECTED", buildJavaStackSummary());
                     }
                     if (ioReady && NativeCore.isPathBlockedForGuest(orig)) {
                         if (NativeCore.isSfiAuditEnabled()) {
-                            NativeCore.recordJavaAuditEvent("HOST_PATH_PROBE", "JAVA", orig, "BLOCKED", method.getName());
+                            NativeCore.recordJavaAuditEvent("HOST_PATH_PROBE", "JAVA", orig, "BLOCKED", methodName);
                         }
-                        throw new ErrnoException(method.getName(), OsConstants.ENOENT);
+                        throw new ErrnoException(methodName, OsConstants.ENOENT);
                     }
                     String redirected = IOCore.get().redirectPath(orig);
                     if (NativeCore.isSfiAuditEnabled() && orig.startsWith("/proc/") && !orig.equals(redirected)) {
-                        NativeCore.recordJavaAuditEvent("PROC_MAPS", "JAVA", orig, "SPOOFED", method.getName());
+                        NativeCore.recordJavaAuditEvent("PROC_MAPS", "JAVA", orig, "SPOOFED", methodName);
                     }
                     args[i] = redirected;
                 }
             }
         }
-        return super.invoke(proxy, method, args);
+        Object result = super.invoke(proxy, method, args);
+        if (result instanceof String && ("realpath".equals(methodName) || "getenv".equals(methodName))) {
+            String raw = (String) result;
+            String linkPath = ("realpath".equals(methodName) && args != null && args.length > 0 && args[0] instanceof String)
+                    ? (String) args[0] : null;
+            String filtered = NativeCore.filterReadlinkTarget(linkPath, raw);
+            if (filtered != null) {
+                if (NativeCore.isSfiAuditEnabled() && !filtered.equals(raw)) {
+                    NativeCore.recordJavaAuditEvent("PROC_INFO", "JAVA", raw, "SPOOFED", "Os." + methodName);
+                }
+                return filtered;
+            }
+        }
+        return result;
     }
 
     @ProxyMethod("getuid")
     public static class getuid extends MethodHook {
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            int callUid = (int) method.invoke(who, args);
+            return getFakeUid(callUid);
+        }
+    }
+
+    @ProxyMethod("geteuid")
+    public static class geteuid extends MethodHook {
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            int callUid = (int) method.invoke(who, args);
+            return getFakeUid(callUid);
+        }
+    }
+
+    @ProxyMethod("getgid")
+    public static class getgid extends MethodHook {
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            int callUid = (int) method.invoke(who, args);
+            return getFakeUid(callUid);
+        }
+    }
+
+    @ProxyMethod("getegid")
+    public static class getegid extends MethodHook {
 
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
@@ -89,14 +137,65 @@ public class OsStub extends ClassInvocationStub {
 
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            Object invoke = null;
+            Object invoke;
             try {
                 invoke = method.invoke(who, args);
             } catch (Throwable e) {
-                throw e.getCause();
+                throw e.getCause() != null ? e.getCause() : e;
             }
-            Reflector.with(invoke).field("st_uid").set(getFakeUid(-1));
+            spoofStructStat(invoke);
             return invoke;
+        }
+    }
+
+    @ProxyMethod("lstat")
+    public static class lstat extends MethodHook {
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            Object invoke;
+            try {
+                invoke = method.invoke(who, args);
+            } catch (Throwable e) {
+                throw e.getCause() != null ? e.getCause() : e;
+            }
+            spoofStructStat(invoke);
+            return invoke;
+        }
+    }
+
+    @ProxyMethod("fstat")
+    public static class fstat extends MethodHook {
+
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            Object invoke;
+            try {
+                invoke = method.invoke(who, args);
+            } catch (Throwable e) {
+                throw e.getCause() != null ? e.getCause() : e;
+            }
+            spoofStructStat(invoke);
+            return invoke;
+        }
+    }
+
+    private static void spoofStructStat(Object st) {
+        if (st == null) return;
+        try {
+            int hostUid = BlackBoxCore.getHostUid();
+            int fakeUid = getFakeUid(hostUid);
+            if (fakeUid == hostUid) return;
+            Reflector ref = Reflector.with(st);
+            Integer stUid = ref.field("st_uid").get();
+            if (stUid != null && stUid == hostUid) {
+                ref.field("st_uid").set(fakeUid);
+            }
+            Integer stGid = ref.field("st_gid").get();
+            if (stGid != null && stGid == hostUid) {
+                ref.field("st_gid").set(fakeUid);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -175,7 +274,7 @@ public class OsStub extends ClassInvocationStub {
                     .append(el.getMethodName())
                     .append(':')
                     .append(el.getLineNumber());
-            if (++count >= 4) break;
+            if (++count >= 8) break;
         }
         return sb.toString();
     }

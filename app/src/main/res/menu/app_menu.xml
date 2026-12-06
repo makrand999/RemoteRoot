@@ -1,6 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <item android:id="@+id/app_launch_record" android:title="@string/app_launch_record"/>
+
+    <item android:id="@+id/app_runs" android:title="@string/app_runs"/>
+
+    <item android:id="@+id/app_hooks" android:title="@string/app_hooks"/>
+
+    <item android:id="@+id/app_traffic" android:title="@string/app_traffic"/>
+
     <item android:id="@+id/app_scripts" android:title="@string/app_scripts"/>
 
     <item android:id="@+id/app_clear" android:title="@string/app_clear"/>

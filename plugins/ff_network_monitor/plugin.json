@@ -1,0 +1,100 @@
+{
+  "id": "ff-network-monitor",
+  "name": "Free Fire Decrypted Network Monitor",
+  "version": "1.0.0",
+  "author": "BlackBox Workbench",
+  "description": "Headless agent-first network monitor for com.garena.game.ffi (1.134.1): 1s /proc/net socket flows, TLS/HTTP/DNS + NSS keylog + X.509 certs, in-process UDP session key capture, and decrypted/enum-resolved UDP, Lobby TCP, and HTTP protobuf telemetry.",
+  "package_name": "com.garena.game.ffi",
+  "enabled": true,
+  "dex_entry_class": "com.blackbox.ffnetmon.FfNetworkMonitorModule",
+  "tags": ["network", "telemetry", "freefire"],
+  "settings_schema": [
+    {
+      "key": "ssl_tap",
+      "label": "Capture TLS Plaintext & NSS Keylog",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "ssl_unpin",
+      "label": "Bypass SSL Pinning",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "key": "capture_http",
+      "label": "Capture Java HTTP / OkHttp",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "capture_dns",
+      "label": "Capture DNS Lookups",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "poll_interval_ms",
+      "label": "Socket Inventory Poll (ms)",
+      "type": "int",
+      "default": 1000
+    },
+    {
+      "key": "emit_all_socket_ticks",
+      "label": "Emit Every Socket Poll Tick (verbose)",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "key": "capture_udp_packets",
+      "label": "Capture Decrypted Game UDP/RUDP",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "capture_tcp_packets",
+      "label": "Capture Decrypted Lobby TCP",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "capture_http_proto",
+      "label": "Capture HTTP X-GA Protobuf Bodies",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "skip_high_freq_udp_sync",
+      "label": "Skip High-Freq Unreliable State Sync (0x7d1/0x7dc)",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "key": "max_payload_bytes",
+      "label": "Max Decrypted Payload Bytes per Event",
+      "type": "int",
+      "default": 4096
+    },
+    {
+      "key": "save_local_jsonl",
+      "label": "Also Save Rolling JSONL to Plugin Data Dir",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "libraries",
+      "label": "Extra libssl Names (comma-separated)",
+      "type": "string",
+      "default": ""
+    }
+  ],
+  "panel": {
+    "title": "FF Network Monitor",
+    "metrics": [
+      { "key": "sockets_open", "label": "Sockets" },
+      { "key": "keys_found", "label": "Keys" },
+      { "key": "udp_total", "label": "UDP" },
+      { "key": "tcp_total", "label": "TCP" }
+    ]
+  }
+}

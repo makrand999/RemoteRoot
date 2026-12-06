@@ -559,15 +559,39 @@ public class ActivityStack {
     }
 
     public void onActivityDestroyed(int userId, IBinder token) {
+        String pkgToKill = null;
         synchronized (mTasks) {
-            synchronizeTasks();
             ActivityRecord activityRecord = findActivityRecordByToken(userId, token);
+            synchronizeTasks();
             if (activityRecord == null) {
                 return;
             }
             activityRecord.finished = true;
             Log.d(TAG, "onActivityDestroyed : " + activityRecord.component.toString());
-            activityRecord.task.removeActivity(activityRecord);
+            TaskRecord task = activityRecord.task;
+            task.removeActivity(activityRecord);
+            if (task.needNewTask()) {
+                mTasks.remove(task.id);
+                String pkg = activityRecord.info != null ? activityRecord.info.packageName : null;
+                if (pkg != null && !pkg.isEmpty()) {
+                    boolean stillHasTask = false;
+                    for (TaskRecord tr : mTasks.values()) {
+                        if (tr.userId == userId && tr.rootIntent != null && tr.rootIntent.getComponent() != null
+                                && pkg.equals(tr.rootIntent.getComponent().getPackageName()) && !tr.needNewTask()) {
+                            stillHasTask = true;
+                            break;
+                        }
+                    }
+                    if (!stillHasTask) {
+                        pkgToKill = pkg;
+                    }
+                }
+            }
+        }
+        if (pkgToKill != null) {
+            try {
+                BProcessManagerService.get().killPackageAsUser(pkgToKill, userId);
+            } catch (Throwable ignored) {}
         }
     }
 

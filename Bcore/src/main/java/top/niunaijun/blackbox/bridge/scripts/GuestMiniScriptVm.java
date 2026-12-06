@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 import top.niunaijun.blackbox.bridge.GuestBridgePlugins;
+import top.niunaijun.blackbox.core.IOCore;
 import top.niunaijun.blackbox.core.NativeCore;
 
 /**
@@ -124,8 +125,13 @@ public final class GuestMiniScriptVm {
     private GuestMiniScriptVm() {}
 
     public static JSONObject execute(String scriptId, String source, JSONObject settings, boolean allowHooks) throws Exception {
+        return executeWithParams(scriptId, source, settings, null, allowHooks);
+    }
+
+    public static JSONObject executeWithParams(
+            String scriptId, String source, JSONObject settings, JSONObject params, boolean allowHooks) throws Exception {
         List<String> logs = new ArrayList<>();
-        Map<String, Object> globals = buildGlobals(scriptId, settings, allowHooks, logs);
+        Map<String, Object> globals = buildGlobals(scriptId, settings, params, allowHooks, logs);
         Object lastResult = evalWithGlobals(source, globals);
         JSONObject out = new JSONObject()
                 .put("ok", true)
@@ -134,6 +140,35 @@ public final class GuestMiniScriptVm {
             out.put("result", toJsonCompatible(lastResult));
         }
         return out;
+    }
+
+    public static Object invokeActionCallback(Object fnObj, JSONObject params) throws Exception {
+        Object paramArg = jsonToJsValue(params != null ? params : new JSONObject());
+        Object raw = invokeCallable(fnObj, Collections.singletonList(paramArg));
+        return toJsonCompatible(raw);
+    }
+
+    private static Object jsonToJsValue(Object v) {
+        if (v == null || v == JSONObject.NULL) return null;
+        if (v instanceof JSONObject) {
+            JSONObject jo = (JSONObject) v;
+            Map<String, Object> map = new LinkedHashMap<>();
+            java.util.Iterator<String> it = jo.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                map.put(k, jsonToJsValue(jo.opt(k)));
+            }
+            return map;
+        }
+        if (v instanceof JSONArray) {
+            JSONArray ja = (JSONArray) v;
+            List<Object> list = new ArrayList<>(ja.length());
+            for (int i = 0; i < ja.length(); i++) {
+                list.add(jsonToJsValue(ja.opt(i)));
+            }
+            return list;
+        }
+        return v;
     }
 
     public static Object evalWithGlobals(String source, Map<String, Object> globals) throws Exception {
@@ -166,10 +201,13 @@ public final class GuestMiniScriptVm {
     private static Map<String, Object> buildGlobals(
             final String scriptId,
             final JSONObject settings,
+            final JSONObject params,
             final boolean allowHooks,
             final List<String> logs) {
         Map<String, Object> g = new HashMap<>();
         final JSONObject effSettings = settings == null ? new JSONObject() : settings;
+        final JSONObject effParams = params == null ? new JSONObject() : params;
+        g.put("params", jsonToJsValue(effParams));
 
         final BuiltinObject logFn = (m, args) -> {
             StringBuilder sb = new StringBuilder();
@@ -185,6 +223,57 @@ public final class GuestMiniScriptVm {
         g.put("log", logFn);
 
         g.put("console", (BuiltinObject) (m, args) -> logFn.call("", args));
+
+        final BuiltinObject emitFn = (m, args) -> {
+            if (args.isEmpty()) return false;
+            String evType = String.valueOf(args.get(0));
+            Object payload = args.size() > 1 ? toJsonCompatible(args.get(1)) : null;
+            if (payload instanceof JSONObject) {
+                GuestScriptRuntime.recordEvent(scriptId, evType, payload.toString(), (JSONObject) payload);
+            } else {
+                String detail = payload == null ? "" : String.valueOf(payload);
+                GuestScriptRuntime.recordEvent(scriptId, evType, detail, null);
+            }
+            return true;
+        };
+        g.put("emit", emitFn);
+
+        g.put("panel", (BuiltinObject) (method, args) -> {
+            switch (method) {
+                case "setMetric":
+                    if (args.size() >= 2) {
+                        GuestScriptRuntime.setPluginMetric(
+                                scriptId, String.valueOf(args.get(0)), toJsonCompatible(args.get(1)));
+                        return true;
+                    }
+                    return false;
+                case "getMetric":
+                    return args.isEmpty() ? null
+                            : GuestScriptRuntime.getPluginMetric(scriptId, String.valueOf(args.get(0)));
+                case "clearMetrics":
+                    GuestScriptRuntime.clearPluginMetrics(scriptId);
+                    return true;
+                case "emit":
+                    return emitFn.call("", args);
+                case "onAction":
+                case "registerAction": {
+                    if (!allowHooks || args.size() < 2) return false;
+                    String actionId = String.valueOf(args.get(0));
+                    String label = actionId;
+                    Object fnObj;
+                    if (args.size() >= 3 && args.get(1) instanceof String) {
+                        label = String.valueOf(args.get(1));
+                        fnObj = args.get(2);
+                    } else {
+                        fnObj = args.get(1);
+                    }
+                    GuestScriptRuntime.registerJsAction(scriptId, actionId, label, "", fnObj);
+                    return true;
+                }
+                default:
+                    return null;
+            }
+        });
 
         g.put("JSON", (BuiltinObject) (method, args) -> {
             if ("stringify".equals(method)) {
@@ -257,13 +346,29 @@ public final class GuestMiniScriptVm {
         g.put("String", (BuiltinObject) (m, args) -> args.isEmpty() ? "" : String.valueOf(args.get(0)));
         g.put("Boolean", (BuiltinObject) (m, args) -> !args.isEmpty() && isTruthy(args.get(0)));
 
-        g.put("settings", (BuiltinObject) (method, args) -> {
-            if ("get".equals(method) && !args.isEmpty()) {
-                String k = String.valueOf(args.get(0));
-                if (effSettings.has(k)) return effSettings.opt(k);
-                return args.size() > 1 ? args.get(1) : null;
+        g.put("settings", new PropertyObject() {
+            @Override
+            public Object call(String method, List<Object> args) {
+                if ("get".equals(method) && !args.isEmpty()) {
+                    String k = String.valueOf(args.get(0));
+                    if (effSettings.has(k)) return effSettings.opt(k);
+                    return args.size() > 1 ? args.get(1) : null;
+                }
+                if ("has".equals(method) && !args.isEmpty()) {
+                    return effSettings.has(String.valueOf(args.get(0)));
+                }
+                return effSettings.toString();
             }
-            return effSettings.toString();
+
+            @Override
+            public Object getProperty(String prop) {
+                return effSettings.has(prop) ? effSettings.opt(prop) : null;
+            }
+
+            @Override
+            public boolean setProperty(String prop, Object value) {
+                return false;
+            }
         });
 
         g.put("ui", (BuiltinObject) (method, args) -> {
@@ -442,12 +547,44 @@ public final class GuestMiniScriptVm {
                             || NativeCore.removeGuestMemoryFreeze(scriptId + ":frz:" + targetArg.replaceFirst("^0[xX]", ""));
                 case "freezes":
                     return new JSONObject(NativeCore.listGuestMemoryFreezes());
+                case "alloc": {
+                    int sz = args.isEmpty() ? 64 : toInt(args.get(0), 64);
+                    return NativeCore.allocGuestMemory(sz);
+                }
+                case "free": {
+                    if (args.isEmpty()) return false;
+                    return NativeCore.freeGuestMemory(toLong(args.get(0), 0L));
+                }
+                case "allocUtf8String": {
+                    String text = args.isEmpty() ? "" : String.valueOf(args.get(0));
+                    byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+                    long ptr = NativeCore.allocGuestMemory(bytes.length + 1);
+                    if (ptr == 0L) return 0L;
+                    StringBuilder hex = new StringBuilder((bytes.length + 1) * 2);
+                    for (byte b : bytes) hex.append(String.format("%02x", b & 0xff));
+                    hex.append("00");
+                    NativeCore.writeGuestMemory(ptr, hex.toString(), false);
+                    return ptr;
+                }
                 default:
                     return null;
             }
         };
         g.put("memory", memoryObj);
         g.put("Memory", memoryObj);
+
+        g.put("NativeFunction", (BuiltinObject) (method, args) -> {
+            if (args.isEmpty()) return null;
+            final long fnAddr = toLong(args.get(0), 0L);
+            return (BuiltinObject) (m, callArgs) -> {
+                if (fnAddr == 0L) return 0L;
+                long[] a = new long[6];
+                for (int i = 0; i < Math.min(6, callArgs.size()); i++) {
+                    a[i] = toLong(callArgs.get(i), 0L);
+                }
+                return NativeCore.callGuestNativeFunction(fnAddr, a[0], a[1], a[2], a[3], a[4], a[5]);
+            };
+        });
 
         g.put("Module", (BuiltinObject) (method, args) -> {
             switch (method) {
@@ -494,7 +631,16 @@ public final class GuestMiniScriptVm {
         });
 
         g.put("Interceptor", (BuiltinObject) (method, args) -> {
-            if (!"attach".equals(method) || !allowHooks || args.size() < 2) return false;
+            if (!allowHooks) return false;
+            if ("revert".equals(method) && !args.isEmpty()) {
+                return NativeCore.unregisterScriptNativeHook(String.valueOf(args.get(0)));
+            }
+            if ("detachAll".equals(method)) {
+                NativeCore.clearScriptJsCallbackHooks();
+                GuestNativeCallbackBridge.clearScriptCallbacks(scriptId);
+                return true;
+            }
+            if (!"attach".equals(method) || args.size() < 2) return false;
             Object target = args.get(0);
             Object cbObj = args.get(1);
             String hookId = scriptId + ":ic:" + System.identityHashCode(cbObj) + ":" + target;
@@ -563,6 +709,128 @@ public final class GuestMiniScriptVm {
                             scriptId + ":np:" + lib + ":" + symOrOff, lib, sym, off,
                             opts.optBoolean("backtrace", true), opts.optInt("read_str_mask", 0));
                 }
+                case "pltHook": {
+                    if (!allowHooks || args.size() < 3) return false;
+                    String lib = String.valueOf(args.get(0));
+                    String sym = String.valueOf(args.get(1));
+                    Object spec = args.get(2);
+                    String hookId = scriptId + ":plt:" + lib + ":" + sym;
+                    if (spec instanceof Map || spec instanceof FunctionValue) {
+                        if (!registerJsNativeCallbacks(scriptId, hookId, spec)) return false;
+                        return NativeCore.registerScriptPltHook(hookId, lib, sym, 4, 0L);
+                    }
+                    JSONObject opts = toJsonObj(spec);
+                    String act = opts.optString("action", "return_int");
+                    int code = "nop_void".equals(act) ? 1 : "log".equals(act) ? 2 : "call_and_override".equals(act) ? 3 : 0;
+                    long rv = opts.optLong("return_value", 0L);
+                    return NativeCore.registerScriptPltHook(hookId, lib, sym, code, rv);
+                }
+                case "onLibraryLoaded": {
+                    if (!allowHooks || args.size() < 2) return false;
+                    String filter = String.valueOf(args.get(0));
+                    Object fnObj = args.get(1);
+                    if (!(fnObj instanceof FunctionValue)) return false;
+                    final FunctionValue fn = (FunctionValue) fnObj;
+                    GuestNativeCallbackBridge.registerLibraryListener(scriptId, filter, path ->
+                            invokeCallable(fn, Collections.singletonList((Object) path)));
+                    return true;
+                }
+                case "call": {
+                    if (args.isEmpty()) return 0L;
+                    long addr = toLong(args.get(0), 0L);
+                    long[] a = new long[6];
+                    for (int i = 1; i < Math.min(7, args.size()); i++) {
+                        a[i - 1] = toLong(args.get(i), 0L);
+                    }
+                    return NativeCore.callGuestNativeFunction(addr, a[0], a[1], a[2], a[3], a[4], a[5]);
+                }
+                case "unhook":
+                    return allowHooks && !args.isEmpty()
+                            && NativeCore.unregisterScriptNativeHook(String.valueOf(args.get(0)));
+                default:
+                    return null;
+            }
+        });
+
+        g.put("io", (BuiltinObject) (method, args) -> {
+            if (!allowHooks || args.isEmpty()) return false;
+            if ("redirect".equals(method) && args.size() >= 2) {
+                boolean isFile = args.size() < 3 || isTruthy(args.get(2));
+                IOCore.get().addRedirectRule(String.valueOf(args.get(0)), String.valueOf(args.get(1)), isFile);
+                return true;
+            }
+            if ("block".equals(method)) {
+                IOCore.get().addBlackRedirect(String.valueOf(args.get(0)));
+                return true;
+            }
+            return false;
+        });
+
+        g.put("plugin", (BuiltinObject) (method, args) -> {
+            android.content.Context hostCtx = top.niunaijun.blackbox.BlackBoxCore.getContext();
+            if ("loadLibrary".equals(method) && !args.isEmpty() && allowHooks) {
+                java.io.File so = BridgeScriptStore.resolveNativeLibrary(hostCtx, scriptId, String.valueOf(args.get(0)));
+                if (so == null || !so.isFile()) return false;
+                System.load(so.getAbsolutePath());
+                return true;
+            }
+            if ("assetPath".equals(method) && !args.isEmpty()) {
+                String rel = String.valueOf(args.get(0));
+                if (rel.contains("..") || rel.startsWith("/")) return "";
+                java.io.File f = new java.io.File(BridgeScriptStore.pluginAssetsDir(hostCtx, scriptId), rel);
+                return f.exists() ? f.getAbsolutePath() : "";
+            }
+            if ("dataDir".equals(method)) {
+                return BridgeScriptStore.pluginDataDir(hostCtx, scriptId).getAbsolutePath();
+            }
+            if ("emitStream".equals(method) && args.size() >= 2) {
+                String stream = String.valueOf(args.get(0));
+                String evType = String.valueOf(args.get(1));
+                JSONObject data = args.size() > 2 ? toJsonObj(args.get(2)) : new JSONObject();
+                GuestScriptRuntime.recordStreamEvent(scriptId, stream, evType, data);
+                return true;
+            }
+            return null;
+        });
+
+        g.put("traffic", (BuiltinObject) (method, args) -> {
+            switch (method) {
+                case "configure":
+                    return GuestTrafficCollector.configure(args.isEmpty() ? new JSONObject() : toJsonObj(args.get(0)));
+                case "emitKeylog":
+                    return !args.isEmpty() && GuestTrafficCollector.emitKeylog(String.valueOf(args.get(0)));
+                case "emitKey":
+                    return !args.isEmpty() && GuestTrafficCollector.emitKey(toJsonObj(args.get(0)));
+                case "emitCert":
+                    return !args.isEmpty() && GuestTrafficCollector.emitCert(toJsonObj(args.get(0)));
+                case "emitPacket":
+                    return !args.isEmpty() && GuestTrafficCollector.emitPacket(toJsonObj(args.get(0)));
+                case "read": {
+                    JSONObject opts = new JSONObject();
+                    if (!args.isEmpty()) {
+                        if (args.get(0) instanceof Number) {
+                            opts.put("limit", toInt(args.get(0), 100));
+                            if (args.size() > 1) opts.put("clear", isTruthy(args.get(1)));
+                        } else {
+                            opts = toJsonObj(args.get(0));
+                        }
+                    }
+                    return GuestTrafficCollector.read(opts);
+                }
+                case "sockets": {
+                    int uid = -1;
+                    if (!args.isEmpty()) {
+                        uid = toInt(args.get(0), -1);
+                    } else {
+                        try {
+                            uid = android.os.Process.myUid();
+                        } catch (Throwable ignored) {}
+                    }
+                    return GuestTrafficCollector.snapshotSockets(uid);
+                }
+                case "clear":
+                    GuestTrafficCollector.clear();
+                    return true;
                 default:
                     return null;
             }
@@ -983,7 +1251,7 @@ public final class GuestMiniScriptVm {
         int n = src.length();
         while (i < n) {
             char c = src.charAt(i);
-            if (Character.isWhitespace(c)) { i++; continue; }
+            if (c == '\uFEFF' || Character.isWhitespace(c)) { i++; continue; }
             if (c == '/' && i + 1 < n && src.charAt(i + 1) == '/') {
                 i += 2;
                 while (i < n && src.charAt(i) != '\n') i++;

@@ -2,8 +2,17 @@ package top.niunaijun.blackbox.fake.hook;
 
 import android.util.Log;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.fake.delegate.AppInstrumentation;
@@ -226,6 +235,111 @@ public class HookManager {
             }
         }
         injectAll();
+    }
+
+    private static final Set<String> CRITICAL_HOOKS = new HashSet<>(java.util.Arrays.asList(
+            "IActivityManagerProxy",
+            "IPackageManagerProxy",
+            "IContentProviderProxy",
+            "IActivityTaskManagerProxy",
+            "HCallbackProxy",
+            "AppInstrumentation",
+            "OsStub"
+    ));
+
+    public void applyDisabledHooks(Set<String> disabledHookIds) {
+        if (disabledHookIds == null) return;
+        for (IInjectHook hook : mInjectors.values()) {
+            if (hook instanceof ClassInvocationStub) {
+                String id = hook.getClass().getSimpleName();
+                ((ClassInvocationStub) hook).setHookEnabled(!disabledHookIds.contains(id));
+            }
+        }
+    }
+
+    public boolean setBuiltinHookEnabled(String hookId, boolean enabled) {
+        if (hookId == null || hookId.isEmpty()) return false;
+        boolean updated = false;
+        for (IInjectHook hook : mInjectors.values()) {
+            if (hook.getClass().getSimpleName().equals(hookId) && hook instanceof ClassInvocationStub) {
+                ((ClassInvocationStub) hook).setHookEnabled(enabled);
+                updated = true;
+            }
+        }
+        return updated;
+    }
+
+    public JSONArray snapshotBuiltinHooks(boolean includeMethods) {
+        JSONArray arr = new JSONArray();
+        List<IInjectHook> list = new ArrayList<>(mInjectors.values());
+        Collections.sort(list, Comparator.comparing(h -> h.getClass().getSimpleName()));
+        for (IInjectHook hook : list) {
+            String id = hook.getClass().getSimpleName();
+            boolean critical = CRITICAL_HOOKS.contains(id);
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("id", id)
+                        .put("layer", "java")
+                        .put("category", hook instanceof BinderInvocationStub ? "binder_proxy" : "class_proxy")
+                        .put("class_name", hook.getClass().getName())
+                        .put("critical", critical)
+                        .put("toggleable", hook instanceof ClassInvocationStub && !critical);
+                if (hook instanceof ClassInvocationStub) {
+                    ClassInvocationStub stub = (ClassInvocationStub) hook;
+                    obj.put("enabled", stub.isHookEnabled())
+                            .put("hit_count", stub.getTotalHits())
+                            .put("target_class", stub.getBaseClassName());
+                    List<String> methodNames = stub.getHookedMethodNames();
+                    obj.put("method_count", methodNames.size());
+                    Map<String, Long> methodHits = stub.snapshotMethodHits();
+                    if (includeMethods) {
+                        JSONArray methodsArr = new JSONArray();
+                        for (String mName : methodNames) {
+                            long hits = methodHits.containsKey(mName) ? methodHits.get(mName) : 0L;
+                            methodsArr.put(new JSONObject().put("name", mName).put("hits", hits));
+                        }
+                        obj.put("methods", methodsArr);
+                    } else if (!methodHits.isEmpty()) {
+                        JSONArray top = new JSONArray();
+                        for (Map.Entry<String, Long> e : methodHits.entrySet()) {
+                            if (top.length() >= 8) break;
+                            top.put(new JSONObject().put("name", e.getKey()).put("hits", e.getValue()));
+                        }
+                        obj.put("active_methods", top);
+                    }
+                } else {
+                    obj.put("enabled", true).put("hit_count", 0).put("method_count", 0);
+                }
+            } catch (Exception ignored) {}
+            arr.put(obj);
+        }
+        return arr;
+    }
+
+    public static List<String> knownBuiltinJavaHookIds() {
+        List<String> ids = new ArrayList<>();
+        // Canonical list of built-in Java proxies initialized in BlackBox
+        HookManager tmp = sHookManager;
+        if (!tmp.mInjectors.isEmpty()) {
+            for (Class<?> cls : tmp.mInjectors.keySet()) {
+                ids.add(cls.getSimpleName());
+            }
+            Collections.sort(ids);
+            return ids;
+        }
+        return java.util.Arrays.asList(
+                "AppInstrumentation", "HCallbackProxy", "OsStub",
+                "IActivityManagerProxy", "IActivityTaskManagerProxy", "IActivityClientProxy",
+                "IPackageManagerProxy", "IPermissionManagerProxy", "IPermissionCheckerProxy",
+                "IContentProviderProxy", "ContentResolverProxy", "IAppOpsManagerProxy",
+                "IAccountManagerProxy", "IConnectivityManagerProxy", "IDnsResolverProxy",
+                "ILocationManagerProxy", "ITelephonyManagerProxy", "IWifiManagerProxy",
+                "IWifiScannerProxy", "IWindowManagerProxy", "IDisplayManagerProxy",
+                "IAudioServiceProxy", "AudioRecordProxy", "IMediaSessionManagerProxy",
+                "ISystemSensorManagerProxy", "IDevicePolicyManagerProxy", "IDeviceIdentifiersPolicyProxy",
+                "DeviceIdProxy", "AndroidIdProxy", "FeatureFlagUtilsProxy",
+                "ClassLoaderProxy", "SystemLibraryProxy", "ReLinkerProxy", "FileSystemProxy"
+        );
     }
 
     public void checkEnv(Class<?> clazz) {

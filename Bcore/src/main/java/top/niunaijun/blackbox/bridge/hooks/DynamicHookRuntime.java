@@ -99,8 +99,11 @@ public final class DynamicHookRuntime {
             RECENT_EVENTS.clear();
         }
 
-        JSONArray allRules = BridgeHookStore.listRules(hostContext);
-        JSONArray allDex = BridgeHookStore.listDexModules(hostContext);
+        JSONObject snap = fetchSnapshotForPackage(hostContext, pkg);
+        JSONArray allRules = snap.optJSONArray("rules");
+        JSONArray allDex = snap.optJSONArray("dex_modules");
+        if (allRules == null) allRules = new JSONArray();
+        if (allDex == null) allDex = new JSONArray();
         if (allRules.length() == 0 && allDex.length() == 0) {
             return;
         }
@@ -181,7 +184,7 @@ public final class DynamicHookRuntime {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             throw new UnsupportedOperationException("InMemoryDexClassLoader requires Android 8.0+ (API 26+)");
         }
-        byte[] dexBytes = BridgeHookStore.readDexBytes(hostContext, id);
+        byte[] dexBytes = fetchDexBytes(hostContext, id);
         if (dexBytes == null || !BridgeHookStore.isValidDexBytes(dexBytes)) {
             throw new IllegalStateException("DEX bytes missing or invalid for module " + id);
         }
@@ -414,12 +417,7 @@ public final class DynamicHookRuntime {
         }
     }
 
-    private static void flushStatus(boolean force) {
-        Context ctx = sHostContext;
-        if (ctx == null) return;
-        long now = System.currentTimeMillis();
-        if (!force && now - sLastStatusFlushMs < 250) return;
-        sLastStatusFlushMs = now;
+    public static JSONObject buildStatusJson() {
         try {
             JSONObject hits = new JSONObject();
             for (Map.Entry<String, AtomicLong> e : HIT_COUNTS.entrySet()) {
@@ -431,20 +429,70 @@ public final class DynamicHookRuntime {
                     events.put(ev);
                 }
             }
-            JSONObject status = new JSONObject()
+            return new JSONObject()
                     .put("package_name", sGuestPackage)
                     .put("user_id", sGuestUserId)
                     .put("process_name", sGuestProcess)
                     .put("pid", Process.myPid())
                     .put("installed_at_ms", sInstalledAtMs)
-                    .put("updated_at_ms", now)
+                    .put("updated_at_ms", System.currentTimeMillis())
                     .put("applied_rules", sAppliedRules)
                     .put("applied_dex_modules", sAppliedDex)
                     .put("hit_counts", hits)
                     .put("recent_events", events);
-            BridgeHookStore.writeGuestStatus(ctx, status);
+        } catch (Throwable ignored) {
+            return new JSONObject();
+        }
+    }
+
+    private static void flushStatus(boolean force) {
+        Context ctx = sHostContext;
+        if (ctx == null) return;
+        long now = System.currentTimeMillis();
+        if (!force && now - sLastStatusFlushMs < 250) return;
+        sLastStatusFlushMs = now;
+        try {
+            writeStatusRemoteOrLocal(ctx, buildStatusJson());
         } catch (Throwable ignored) {
         }
+    }
+
+    private static boolean useServerBridgeStorage() {
+        return !BlackBoxCore.get().isServerProcess()
+                && (BlackBoxCore.get().isBlackProcess() || BActivityThread.isThreadInit());
+    }
+
+    private static JSONObject fetchSnapshotForPackage(Context hostContext, String pkg) {
+        try {
+            if (useServerBridgeStorage()) {
+                String raw = BlackBoxCore.getBActivityManager().getBridgeHooksForPackage(pkg);
+                if (raw != null && !raw.isEmpty()) {
+                    return new JSONObject(raw);
+                }
+                return new JSONObject();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return BridgeHookStore.snapshotForPackage(hostContext, pkg);
+        } catch (Throwable ignored) {
+            return new JSONObject();
+        }
+    }
+
+    private static byte[] fetchDexBytes(Context hostContext, String id) throws Exception {
+        if (useServerBridgeStorage()) {
+            return BlackBoxCore.getBActivityManager().readBridgeHookDex(id);
+        }
+        return BridgeHookStore.readDexBytes(hostContext, id);
+    }
+
+    private static void writeStatusRemoteOrLocal(Context ctx, JSONObject status) {
+        if (useServerBridgeStorage()) {
+            BlackBoxCore.getBActivityManager().writeBridgeHookStatus(status.toString());
+            return;
+        }
+        BridgeHookStore.writeGuestStatus(ctx, status);
     }
 
     private static void installUncaughtExceptionGuard() {

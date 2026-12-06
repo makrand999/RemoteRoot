@@ -12,6 +12,7 @@ import androidx.appcompat.widget.PopupMenu
 import androidx.core.os.bundleOf
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
@@ -27,8 +28,12 @@ import top.niunaijun.blackboxa.util.inflate
 import top.niunaijun.blackboxa.util.MemoryManager
 import top.niunaijun.blackboxa.util.toast
 import top.niunaijun.blackboxa.view.base.LoadingActivity
+import top.niunaijun.blackboxa.view.hooks.HookInspectorActivity
 import top.niunaijun.blackboxa.view.main.MainActivity
+import top.niunaijun.blackboxa.view.runs.LaunchRecordDialog
+import top.niunaijun.blackboxa.view.runs.RunManagerActivity
 import top.niunaijun.blackboxa.view.scripts.ScriptManagerActivity
+import top.niunaijun.blackboxa.view.traffic.NetworkInspectorActivity
 import java.util.*
 import kotlin.math.abs
 
@@ -148,11 +153,16 @@ class AppsFragment : Fragment() {
 
             mAdapter.setItemClickListener { _, data, _ ->
                 try {
-                    showLoading()
-                    viewModel.launchApk(data.packageName, userID)
+                    AppDetailActivity.start(
+                        requireContext(),
+                        data.packageName,
+                        data.name,
+                        userID,
+                        data.sourceDir,
+                        data.isXpModule
+                    )
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error launching app: ${e.message}")
-                    hideLoading()
+                    Log.e(TAG, "Error opening app detail: ${e.message}")
                 }
             }
 
@@ -341,6 +351,30 @@ class AppsFragment : Fragment() {
                         it.setOnMenuItemClickListener { item ->
                             try {
                                 when (item.itemId) {
+                                    R.id.app_launch_record -> {
+                                        LaunchRecordDialog.show(
+                                            context = requireContext(),
+                                            scope = viewLifecycleOwner.lifecycleScope,
+                                            packageName = data.packageName,
+                                            appName = data.name,
+                                            userId = userID,
+                                            onLaunching = { showLoading() },
+                                            onFinished = { hideLoading() }
+                                        )
+                                    }
+
+                                    R.id.app_runs -> {
+                                        RunManagerActivity.start(requireContext(), data.packageName, data.name, userID)
+                                    }
+
+                                    R.id.app_hooks -> {
+                                        HookInspectorActivity.start(requireContext(), data.packageName, data.name, userID)
+                                    }
+
+                                    R.id.app_traffic -> {
+                                        NetworkInspectorActivity.startLive(requireContext(), data.packageName, data.name, userID)
+                                    }
+
                                     R.id.app_scripts -> {
                                         ScriptManagerActivity.start(requireContext(), data.packageName, data.name, userID)
                                     }

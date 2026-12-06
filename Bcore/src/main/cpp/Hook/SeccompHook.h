@@ -16,6 +16,7 @@ public:
     };
 
     static bool isInTrustedGate();
+    static bool isActive();
 
     static void registerPltHooks();
     static bool init();
